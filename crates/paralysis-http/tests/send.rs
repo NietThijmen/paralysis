@@ -80,6 +80,13 @@ async fn follows_and_records_redirects() {
     assert_eq!(response.redirects.len(), 1);
     assert_eq!(response.redirects[0].status, 303);
     assert_eq!(response.redirects[0].method, "POST");
+
+    // Both hops sit on one time axis, each on its own connection (the server closes).
+    let (first, last) = (response.redirects[0].timing, response.timing);
+    assert!(first.start < first.connect.unwrap().start);
+    assert!(last.start >= first.headers);
+    assert!(last.connect.unwrap().start >= last.start);
+    assert!(response.redirects[0].remote_addr.is_some());
 }
 
 #[tokio::test]
@@ -131,4 +138,73 @@ async fn rejects_bad_input() {
     assert!(matches!(err, Error::InvalidUrl { .. }));
     let err = client.send(&HttpRequest::new("BAD VERB", "http://x")).await.unwrap_err();
     assert!(matches!(err, Error::InvalidMethod(_)));
+}
+
+#[tokio::test]
+async fn times_the_connection_phases() {
+    let base = serve(|_| reply("200 OK", "", "ok")).await;
+    let client = HttpClient::new().unwrap();
+
+    // An IP address needs no lookup; plain http has no TLS.
+    let response = client.send(&HttpRequest::new("GET", &base)).await.unwrap();
+    let timing = response.timing;
+    assert!(!timing.reused_connection);
+    assert_eq!(timing.dns, None);
+    assert_eq!(timing.tls, None);
+    assert!(response.resolved.is_empty());
+    let connect = timing.connect.expect("a new connection was opened");
+    assert!(connect.start <= connect.end && connect.end <= timing.headers);
+    assert_eq!(timing.connected(), connect.end);
+    assert!(timing.headers <= timing.total);
+
+    // A name is looked up first, and the TCP connect starts when the lookup ends.
+    let by_name = base.replace("127.0.0.1", "localhost");
+    let response = client.send(&HttpRequest::new("GET", by_name)).await.unwrap();
+    let dns = response.timing.dns.expect("localhost was looked up");
+    assert!(response.resolved.iter().any(|ip| ip.is_loopback()), "{:?}", response.resolved);
+    assert_eq!(response.timing.connect.unwrap().start, dns.end);
+}
+
+#[tokio::test]
+async fn notices_a_reused_connection() {
+    // A keep-alive server: answers every request on a connection until it closes.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 8192];
+                while let Ok(n) = socket.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                    if socket.write_all(reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let client = HttpClient::new().unwrap();
+    let request = HttpRequest::new("GET", format!("http://{addr}/"));
+    let first = client.send(&request).await.unwrap();
+    assert!(!first.timing.reused_connection);
+    let second = client.send(&request).await.unwrap();
+    assert!(second.timing.reused_connection, "{:?}", second.timing);
+    assert_eq!(second.timing.connect, None);
+    assert_eq!(second.timing.connected(), second.timing.start);
+}
+
+/// Real TLS against the internet: `cargo test -p paralysis-http -- --ignored`.
+#[tokio::test]
+#[ignore = "needs the network"]
+async fn times_a_tls_handshake() {
+    let response = HttpClient::new().unwrap().send(&HttpRequest::new("GET", "https://example.com/")).await.unwrap();
+    let timing = response.timing;
+    let (dns, connect, tls) = (timing.dns.unwrap(), timing.connect.unwrap(), timing.tls.unwrap());
+    assert!(dns.end <= connect.start && connect.end <= tls.start && tls.end <= timing.headers, "{timing:?}");
+    assert!(tls.duration() > Duration::ZERO);
 }

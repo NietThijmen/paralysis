@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use crate::Headers;
@@ -18,8 +18,12 @@ pub struct HttpResponse {
     pub headers: Headers,
     pub body: Vec<u8>,
     pub remote_addr: Option<SocketAddr>,
+    /// What the final hop's DNS lookup returned. Empty when there was no lookup: the
+    /// host was an IP address or the connection was reused.
+    pub resolved: Vec<IpAddr>,
     /// Earlier hops, in order. Empty when there was no redirect.
     pub redirects: Vec<RedirectHop>,
+    /// The final hop's timing; `total` covers the whole exchange.
     pub timing: Timing,
 }
 
@@ -49,22 +53,65 @@ pub struct RedirectHop {
     pub url: String,
     pub status: u16,
     pub headers: Headers,
+    pub remote_addr: Option<SocketAddr>,
+    pub resolved: Vec<IpAddr>,
+    /// The hop's timing. Its body is not read, so `total` equals `headers`.
+    pub timing: Timing,
 }
 
-/// When things happened, measured from the moment the request started.
+/// When things happened during one hop, measured from the moment the request (its
+/// first hop) started, so the hops of a redirect chain line up on one time axis.
 ///
-/// reqwest does not expose DNS, connect or TLS phases; those need a custom connector.
-#[derive(Clone, Copy, Debug, Default)]
+/// The connection phases are `None` when the hop did not go through them: no DNS for
+/// an IP address, no TLS for http, and none of the three on a reused connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timing {
-    /// Until the final response's headers arrived (time to first byte).
+    /// When this hop's request began. Zero for the first hop.
+    pub start: Duration,
+    pub dns: Option<Span>,
+    /// The TCP connect.
+    pub connect: Option<Span>,
+    pub tls: Option<Span>,
+    /// The hop went over a connection kept open from an earlier request.
+    pub reused_connection: bool,
+    /// The response headers arrived (time to first byte).
     pub headers: Duration,
-    /// Until the whole body was read.
+    /// The whole body was read.
     pub total: Duration,
 }
 
 impl Timing {
+    /// When the connection was ready to send on.
+    pub fn connected(&self) -> Duration {
+        [self.tls, self.connect, self.dns].into_iter().flatten().next().map_or(self.start, |span| span.end)
+    }
+
+    /// From the connection being ready to the first byte of the response: sending the
+    /// request and the server working on it.
+    pub fn waiting(&self) -> Duration {
+        self.headers.saturating_sub(self.connected())
+    }
+
     /// Time spent reading the body after the headers.
     pub fn download(&self) -> Duration {
         self.total.saturating_sub(self.headers)
     }
+}
+
+/// A stretch of time, as offsets from the start of the request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub start: Duration,
+    pub end: Duration,
+}
+
+impl Span {
+    pub fn duration(&self) -> Duration {
+        self.end.saturating_sub(self.start)
+    }
+}
+
+/// The reason phrase for a status code, like `Not Found`, if it has one.
+pub fn canonical_reason(status: u16) -> Option<&'static str> {
+    reqwest::StatusCode::from_u16(status).ok().and_then(|status| status.canonical_reason())
 }

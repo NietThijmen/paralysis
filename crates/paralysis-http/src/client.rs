@@ -1,16 +1,20 @@
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, COOKIE, LOCATION};
 use reqwest::{redirect, Method, StatusCode, Url};
 
-use crate::{Body, Error, Headers, HttpRequest, HttpResponse, RedirectHop, Timing};
+use crate::probe::{self, ConnectLayer, Probe, TimedResolver};
+use crate::{tls, Body, Error, Headers, HttpRequest, HttpResponse, RedirectHop};
 
 const USER_AGENT: &str = concat!("paralysis/", env!("CARGO_PKG_VERSION"));
 
 /// Sends [`HttpRequest`]s. Cheap to clone; clones share connection pools.
 ///
 /// Redirects are followed here rather than by reqwest, so every hop is recorded and
-/// `follow_redirects`/`max_redirects` can differ per request.
+/// `follow_redirects`/`max_redirects` can differ per request. The DNS lookup, TCP
+/// connect and TLS handshake of every hop are timed through hooks in the resolver,
+/// connector and TLS session store (see the `probe` module).
 #[derive(Clone)]
 pub struct HttpClient {
     verified: reqwest::Client,
@@ -25,15 +29,16 @@ impl HttpClient {
 
     /// Send the request and read the whole response.
     pub async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, Error> {
+        let probe = Arc::new(Mutex::new(Probe::default()));
+        let send = probe::scope(probe.clone(), self.send_inner(request, &probe));
         match request.options.timeout {
-            Some(limit) => tokio::time::timeout(limit, self.send_inner(request))
-                .await
-                .unwrap_or(Err(Error::Timeout)),
-            None => self.send_inner(request).await,
+            Some(limit) => tokio::time::timeout(limit, send).await.unwrap_or(Err(Error::Timeout)),
+            None => send.await,
         }
     }
 
-    async fn send_inner(&self, request: &HttpRequest) -> Result<HttpResponse, Error> {
+    async fn send_inner(&self, request: &HttpRequest, probe: &Mutex<Probe>) -> Result<HttpResponse, Error> {
+        let lock = || probe.lock().unwrap_or_else(|e| e.into_inner());
         let client = if request.options.verify_tls { &self.verified } else { &self.unverified };
         let mut method = parse_method(&request.method)?;
         let mut url = parse_url(&request.url, &request.query)?;
@@ -56,7 +61,12 @@ impl HttpClient {
             if let Body::Bytes { data, .. } = &body {
                 builder = builder.body(data.clone());
             }
+            let hop_start = start.elapsed();
+            lock().reset();
             let response = builder.send().await?;
+            let headers_at = start.elapsed();
+            let phases = lock().phases(start, url.scheme() == "https");
+            let timing = phases.timing(hop_start, headers_at);
             let status = response.status();
 
             if request.options.follow_redirects && is_followed_redirect(status) {
@@ -69,6 +79,9 @@ impl HttpClient {
                     url: url.to_string(),
                     status: status.as_u16(),
                     headers: header_pairs(response.headers()),
+                    remote_addr: response.remote_addr(),
+                    resolved: phases.resolved,
+                    timing,
                 });
 
                 // 303 always becomes GET; 301/302 turn a POST into GET as browsers do.
@@ -90,7 +103,6 @@ impl HttpClient {
                 continue;
             }
 
-            let headers_at = start.elapsed();
             let version = format!("{:?}", response.version());
             let remote_addr = response.remote_addr();
             let response_headers = header_pairs(response.headers());
@@ -104,18 +116,22 @@ impl HttpClient {
                 headers: response_headers,
                 body,
                 remote_addr,
+                resolved: phases.resolved,
                 redirects,
-                timing: Timing { headers: headers_at, total: start.elapsed() },
+                timing: crate::Timing { total: start.elapsed(), ..timing },
             });
         }
     }
 }
 
 fn build(verify_tls: bool) -> Result<reqwest::Client, Error> {
+    let tls = tls::config(verify_tls).map_err(|err| Error::Setup(format!("TLS: {err}")))?;
     reqwest::Client::builder()
         .redirect(redirect::Policy::none())
         .user_agent(USER_AGENT)
-        .tls_danger_accept_invalid_certs(!verify_tls)
+        .tls_backend_preconfigured(tls)
+        .dns_resolver(Arc::new(TimedResolver))
+        .connector_layer(ConnectLayer)
         .build()
         .map_err(Error::Transport)
 }

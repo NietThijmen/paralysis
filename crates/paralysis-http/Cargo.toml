@@ -6,4 +6,8 @@ description = "Sends resolved requests for Paralysis and records what happened"
 
 [dependencies]
 reqwest.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
 tokio.workspace = true
+tower-layer.workspace = true
+tower-service.workspace = true

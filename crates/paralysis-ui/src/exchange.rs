@@ -4,8 +4,14 @@
 //! can take a while for large responses, so it runs on the network thread together
 //! with the request, and the UI only ever renders the lines it can see.
 
+use std::sync::Arc;
+use std::time::SystemTime;
+
 use gpui::SharedString;
+use paralysis_history::{Entry, Outcome};
 use paralysis_http::{HttpRequest, HttpResponse};
+
+use crate::response_view::ResponseState;
 
 /// Lines longer than this are broken up for display, so a minified megabyte of JSON
 /// does not become one unrenderable line.
@@ -18,10 +24,26 @@ pub struct Exchange {
     pub response: HttpResponse,
     pub body: PreparedBody,
     pub cookies: Vec<Cookie>,
+    pub sent_at: SystemTime,
+    /// The body came from history, where it was stored cut short.
+    pub body_truncated: bool,
+}
+
+/// Turn a send (fresh or from history) into what the response view shows, preparing
+/// the body. Slow for large bodies: call it off the UI thread.
+pub fn prepare(entry: Entry) -> ResponseState {
+    match entry.outcome {
+        Outcome::Response { response, body_truncated } => {
+            let mut exchange = Exchange::new(entry.request, response, entry.sent_at);
+            exchange.body_truncated = body_truncated;
+            ResponseState::Received(Arc::new(exchange))
+        }
+        Outcome::Failed { message, elapsed } => ResponseState::Failed { message: message.into(), elapsed },
+    }
 }
 
 impl Exchange {
-    pub fn new(request: HttpRequest, response: HttpResponse) -> Self {
+    pub fn new(request: HttpRequest, response: HttpResponse, sent_at: SystemTime) -> Self {
         let content_type = response.header("content-type").map(str::to_string);
         let body = PreparedBody::new(&response.body, content_type.as_deref());
         let cookies = response
@@ -30,7 +52,7 @@ impl Exchange {
             .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
             .map(|(_, value)| Cookie::parse(value))
             .collect();
-        Self { request, response, body, cookies }
+        Self { request, response, body, cookies, sent_at, body_truncated: false }
     }
 
     /// The URL the first hop went to, query included.

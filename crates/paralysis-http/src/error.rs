@@ -17,6 +17,8 @@ pub enum Error {
     Timeout,
     /// Connecting, TLS, sending or reading the body failed.
     Transport(reqwest::Error),
+    /// The client could not be set up.
+    Setup(String),
 }
 
 impl fmt::Display for Error {
@@ -33,6 +35,7 @@ impl fmt::Display for Error {
             }
             Error::TooManyRedirects { max } => write!(f, "stopped after {max} redirects"),
             Error::Timeout => write!(f, "request timed out"),
+            Error::Setup(reason) => write!(f, "cannot set up the HTTP client: {reason}"),
             Error::Transport(err) => {
                 write!(f, "{err}")?;
                 // reqwest's top-level message is vague ("error sending request");

@@ -33,6 +33,13 @@ pub struct Theme {
     pub status_redirect: Hsla,
     pub status_client_error: Hsla,
     pub status_server_error: Hsla,
+
+    /// Bars in the timeline's waterfall.
+    pub phase_dns: Hsla,
+    pub phase_connect: Hsla,
+    pub phase_tls: Hsla,
+    pub phase_waiting: Hsla,
+    pub phase_download: Hsla,
 }
 
 impl Global for Theme {}
@@ -69,6 +76,12 @@ impl Theme {
             status_redirect: rgb(0x4a9ee0).into(),
             status_client_error: rgb(0xe0a84a).into(),
             status_server_error: rgb(0xe06c6c).into(),
+
+            phase_dns: rgb(0x4fb3b3).into(),
+            phase_connect: rgb(0xe0a84a).into(),
+            phase_tls: rgb(0xb07fe0).into(),
+            phase_waiting: rgb(0x5fb865).into(),
+            phase_download: rgb(0x3574f0).into(),
         }
     }
 

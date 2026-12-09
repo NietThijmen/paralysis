@@ -1,0 +1,14 @@
+[package]
+name = "paralysis-history"
+version.workspace = true
+edition.workspace = true
+description = "Keeps the requests Paralysis sent and what came back, in .paralysis/local/history"
+
+[dependencies]
+base64.workspace = true
+paralysis-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

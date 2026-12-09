@@ -1,16 +1,17 @@
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use gpui::{
     div, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, SharedString, Subscription, Task,
     TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
+use paralysis_history::{Entry, History, Outcome};
 use tokio::task::AbortHandle;
 
 use crate::actions::{
     CancelRequest, JumpToRequest, NewRequest, SaveRequest, SendRequest, SwitchEnvironment, WORKSPACE_CONTEXT,
 };
-use crate::exchange::Exchange;
+use crate::exchange;
 use crate::model;
 use crate::request_editor::{EditorEvent, RequestEditor};
 use crate::response_view::{ResponseState, ResponseView};
@@ -118,6 +119,8 @@ impl Workspace {
         };
         window.set_window_title(&title);
 
+        let history = project.as_ref().map(|project| History::new(&project.dir));
+        self.response.update(cx, |response, cx| response.set_history(history, cx));
         self.project = project;
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_workspace(tree, environments, environment, problems, cx));
         self.editor.update(cx, |editor, cx| editor.clear(cx));
@@ -150,17 +153,31 @@ impl Workspace {
         };
 
         let started = Instant::now();
+        let sent_at = SystemTime::now();
         self.set_response(&id, ResponseState::Sending { started }, cx);
         self.editor.update(cx, |editor, cx| editor.set_sending(true, cx));
 
+        let history = self.project.as_ref().map(|project| History::new(&project.dir));
+        let environment = self.sidebar.read(cx).environment().map(str::to_string);
         let network = Network::get(cx);
         let client = network.client();
-        // Send and prepare the body for display off the UI thread.
+        let request_id = item.id.clone();
+        // Send, record in history and prepare the body for display, all off the UI
+        // thread. A history that cannot be written does not cost the response.
         let handle = network.spawn(async move {
-            match client.send(&request).await {
-                Ok(response) => Ok(Exchange::new(request, response)),
-                Err(err) => Err(err.to_string()),
-            }
+            let outcome = match client.send(&request).await {
+                Ok(response) => Outcome::Response { response, body_truncated: false },
+                Err(err) => Outcome::Failed { message: err.to_string(), elapsed: started.elapsed() },
+            };
+            let entry = Entry { sent_at, environment, request, outcome };
+            let recorded = history.and_then(|history| match history.record(&request_id, &entry) {
+                Ok(summary) => Some(summary),
+                Err(err) => {
+                    eprintln!("paralysis: could not record history for {request_id}: {err}");
+                    None
+                }
+            });
+            (exchange::prepare(entry), recorded)
         });
         let abort = handle.abort_handle();
 
@@ -175,14 +192,21 @@ impl Workspace {
                 if this.in_flight.as_ref().is_none_or(|f| f.generation != generation) {
                     return;
                 }
-                let state = match result {
-                    Ok(Ok(exchange)) => ResponseState::Received(exchange.into()),
-                    Ok(Err(message)) => ResponseState::Failed { message: message.into(), elapsed: started.elapsed() },
-                    Err(join) if join.is_cancelled() => ResponseState::Cancelled,
-                    Err(join) => ResponseState::Failed { message: format!("request task failed: {join}").into(), elapsed: started.elapsed() },
-                };
                 this.in_flight = None;
-                this.set_response(&task_id, state, cx);
+                match result {
+                    Ok((state, recorded)) => this.response.update(cx, |response, cx| {
+                        response.finish(task_id.clone(), state, sent_at, recorded, cx)
+                    }),
+                    Err(join) => {
+                        let state = if join.is_cancelled() {
+                            ResponseState::Cancelled
+                        } else {
+                            let message = format!("request task failed: {join}").into();
+                            ResponseState::Failed { message, elapsed: started.elapsed() }
+                        };
+                        this.set_response(&task_id, state, cx);
+                    }
+                }
                 this.editor.update(cx, |editor, cx| editor.set_sending(false, cx));
             })
             .ok();

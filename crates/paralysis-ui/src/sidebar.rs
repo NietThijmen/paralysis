@@ -73,6 +73,11 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// The selected environment's name.
+    pub fn environment(&self) -> Option<&str> {
+        self.environment.as_deref()
+    }
+
     pub fn toggle_environment_menu(&mut self, cx: &mut Context<Self>) {
         self.environment_menu_open = !self.environment_menu_open && !self.environments.is_empty();
         cx.notify();

@@ -41,9 +41,21 @@ No database, no cloud sync, no Electron.
 - **Body:** pretty-printed JSON, raw text and a hex view for binary responses; large
   bodies are prepared off the UI thread and rendered lazily
 - **Headers** and **Cookies** (parsed from `Set-Cookie`)
-- **Timeline:** time to first byte, download and total time; the request as sent; the
-  full redirect chain with each hop's status, method and location; final URL, HTTP
-  version and remote address
+- **Timeline:** a waterfall of DNS lookup, TCP connect, TLS handshake, waiting and
+  download, for every hop of a redirect chain on one time axis; reused connections are
+  marked. Also the resolved addresses, remote address and HTTP version, the request as
+  sent and each redirect's status, method and location
+- **History:** every send is kept with its full response and timeline, newest first,
+  and a request opened without a response this session shows its latest one. Click an
+  entry to view it again. Failed sends are kept too, with their error
+
+### History
+
+History lives in `.paralysis/local/history/`, which is git-ignored, so it stays on your
+machine. Each request has its own folder, and each send is a `.json` file (request,
+response headers, redirects and timing) plus a `.body` file with the response body as
+received. The newest 50 sends of each request are kept, and bodies are stored up to
+10 MB. History holds what the requests carried, tokens and passwords included.
 
 ### Keyboard
 
@@ -98,7 +110,7 @@ Options for `run`:
 | Option            | Effect                                                         |
 |-------------------|----------------------------------------------------------------|
 | `-i, --include`   | Print the status line and response headers before the body     |
-| `-v, --verbose`   | Print the request as sent, redirects, timing and headers to stderr |
+| `-v, --verbose`   | Print the request as sent, redirects, headers and timing (DNS, TCP, TLS, waiting) to stderr |
 | `-q, --quiet`     | Print only the body                                            |
 | `-o, --output F`  | Write the body to `F` (single request only)                    |
 | `--pretty WHEN`   | Re-indent JSON: `auto` (when stdout is a terminal), `always`, `never` |

@@ -1,12 +1,13 @@
 //! `paralysis run`: send one request and print it, or a batch and summarize it.
 
 use std::io::{IsTerminal, Write};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
-use paralysis_http::{Body, HttpClient, HttpRequest, HttpResponse};
+use paralysis_http::{Body, HttpClient, HttpRequest, HttpResponse, Timing};
 use paralysis_workspace::{TreeNode, Workspace};
 
 use crate::output::{self, out, Style};
@@ -212,12 +213,14 @@ fn print_exchange(response: &HttpResponse, style: Style) {
     for hop in &response.redirects {
         let location = header(&hop.headers, "location").unwrap_or("?");
         eprintln!("{}", style.dim(&format!("< {} {} {} -> {location}", hop.status, hop.method, hop.url)));
+        eprintln!("{}", style.dim(&format!("* {}", phases(&hop.timing, &hop.resolved))));
     }
     let reason = response.reason.map(|r| format!(" {r}")).unwrap_or_default();
     eprintln!("{}", style.bold(&format!("< {} {}{reason}", response.version, response.status)));
     for (name, value) in &response.headers {
         eprintln!("{}", style.dim(&format!("< {name}: {value}")));
     }
+    eprintln!("{}", style.dim(&format!("* {}", phases(&response.timing, &response.resolved))));
     let mut details = vec![
         format!("headers after {}", output::duration(response.timing.headers)),
         format!("body in {}", output::duration(response.timing.download())),
@@ -230,6 +233,25 @@ fn print_exchange(response: &HttpResponse, style: Style) {
     }
     eprintln!("{}", style.dim(&format!("* {}", details.join(", "))));
     eprintln!();
+}
+
+/// `dns 12 ms (93.184.215.14), tcp 20 ms, tls 41 ms, waiting 98 ms`
+fn phases(timing: &Timing, resolved: &[IpAddr]) -> String {
+    let mut parts = Vec::new();
+    if timing.reused_connection {
+        parts.push("reused connection".to_string());
+    }
+    if let Some(dns) = timing.dns {
+        let addrs: Vec<String> = resolved.iter().map(IpAddr::to_string).collect();
+        parts.push(format!("dns {} ({})", output::duration(dns.duration()), addrs.join(", ")));
+    }
+    for (name, span) in [("tcp", timing.connect), ("tls", timing.tls)] {
+        if let Some(span) = span {
+            parts.push(format!("{name} {}", output::duration(span.duration())));
+        }
+    }
+    parts.push(format!("waiting {}", output::duration(timing.waiting())));
+    parts.join(", ")
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {

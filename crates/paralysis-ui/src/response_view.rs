@@ -1,14 +1,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     div, prelude::*, px, uniform_list, AnyElement, Context, FontWeight, ListHorizontalSizingBehavior, SharedString,
     Task, Window,
 };
 
+use paralysis_history::{History, Summary};
+use paralysis_http::Timing;
+
 use crate::components::{Segmented, TabBar};
-use crate::exchange::{BodyFormat, Exchange};
+use crate::exchange::{self, BodyFormat, Exchange};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,12 +40,37 @@ pub enum ResponseState {
     Cancelled,
 }
 
-/// Status line and the tabbed viewer for the last response of the open request.
+#[derive(Default)]
+enum HistoryList {
+    #[default]
+    NotLoaded,
+    Loading,
+    Loaded(Vec<Summary>),
+    Failed(SharedString),
+}
+
+/// Everything the view knows about one request.
+#[derive(Default)]
+struct Slot {
+    state: Option<ResponseState>,
+    /// The history entry `state` shows, when it is one.
+    entry: Option<String>,
+    /// When the shown result was sent; `None` for one that was not recorded.
+    sent_at: Option<SystemTime>,
+    history: HistoryList,
+}
+
+/// Status line and the tabbed viewer for the response of the open request, and that
+/// request's history.
 ///
-/// Keeps the last result of every request sent this session, so switching between
-/// requests shows each one's own response.
+/// Keeps the shown result of every request, so switching between requests shows each
+/// one's own response. A request opened without a result this session shows its most
+/// recent one from history.
 pub struct ResponseView {
-    results: HashMap<SharedString, ResponseState>,
+    store: Option<History>,
+    /// Bumped when the workspace changes, so loads for the old one are dropped.
+    generation: u64,
+    slots: HashMap<SharedString, Slot>,
     current: Option<SharedString>,
     active_tab: Tab,
     body_mode: BodyMode,
@@ -53,7 +81,9 @@ pub struct ResponseView {
 impl ResponseView {
     pub fn new(_cx: &mut Context<Self>) -> Self {
         Self {
-            results: HashMap::new(),
+            store: None,
+            generation: 0,
+            slots: HashMap::new(),
             current: None,
             active_tab: Tab::Body,
             body_mode: BodyMode::Pretty,
@@ -61,13 +91,56 @@ impl ResponseView {
         }
     }
 
-    /// Show the result for the request `id`, if it has one.
-    pub fn show(&mut self, id: SharedString, cx: &mut Context<Self>) {
-        self.current = Some(id);
+    /// Use the history of a newly loaded workspace, forgetting all results.
+    pub fn set_history(&mut self, store: Option<History>, cx: &mut Context<Self>) {
+        self.store = store;
+        self.generation += 1;
+        self.slots.clear();
+        self.current = None;
         cx.notify();
     }
 
+    /// Show the result for the request `id`, if it has one.
+    pub fn show(&mut self, id: SharedString, cx: &mut Context<Self>) {
+        self.current = Some(id.clone());
+        self.load_history(id, cx);
+        cx.notify();
+    }
+
+    /// Show a result that is not in history: sending, cancelled or refused before it
+    /// was sent.
     pub fn set_state(&mut self, id: SharedString, state: ResponseState, cx: &mut Context<Self>) {
+        self.put(id, state, None, None, cx);
+    }
+
+    /// Show the result of a finished send, and add it to the history list when it was
+    /// recorded.
+    pub fn finish(
+        &mut self,
+        id: SharedString,
+        state: ResponseState,
+        sent_at: SystemTime,
+        recorded: Option<Summary>,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = recorded.as_ref().map(|summary| summary.id.clone());
+        if let (Some(summary), Some(slot)) = (recorded, self.slots.get_mut(&id)) {
+            if let HistoryList::Loaded(list) = &mut slot.history {
+                list.insert(0, summary);
+                list.truncate(paralysis_history::LIMIT);
+            }
+        }
+        self.put(id, state, entry, Some(sent_at), cx);
+    }
+
+    fn put(
+        &mut self,
+        id: SharedString,
+        state: ResponseState,
+        entry: Option<String>,
+        sent_at: Option<SystemTime>,
+        cx: &mut Context<Self>,
+    ) {
         if let ResponseState::Received(exchange) = &state {
             // A fresh response opens on the most useful view of its body.
             self.body_mode = match exchange.body.format {
@@ -77,18 +150,122 @@ impl ResponseView {
             };
         }
         let sending = matches!(state, ResponseState::Sending { .. });
-        self.results.insert(id, state);
+        let slot = self.slots.entry(id).or_default();
+        slot.state = Some(state);
+        slot.entry = entry;
+        slot.sent_at = sent_at;
         if sending {
             self.start_ticker(cx);
         }
         cx.notify();
     }
 
+    /// Read the request's history list once, and show its newest entry if the request
+    /// has no result yet.
+    fn load_history(&mut self, id: SharedString, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else { return };
+        let slot = self.slots.entry(id.clone()).or_default();
+        if !matches!(slot.history, HistoryList::NotLoaded) {
+            return;
+        }
+        slot.history = HistoryList::Loading;
+        let generation = self.generation;
+        let request_id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let list = cx.background_spawn(async move { store.list(&request_id) }).await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let slot = this.slots.entry(id.clone()).or_default();
+                let newest = match list {
+                    Ok(list) => {
+                        let newest = list.first().map(|summary| summary.id.clone());
+                        slot.history = HistoryList::Loaded(list);
+                        newest
+                    }
+                    Err(err) => {
+                        slot.history = HistoryList::Failed(err.to_string().into());
+                        None
+                    }
+                };
+                if let Some(entry) = newest.filter(|_| slot.state.is_none()) {
+                    this.open_entry(id, entry, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Load the history entry `entry` of request `id` and show it.
+    fn open_entry(&mut self, id: SharedString, entry: String, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else { return };
+        let slot = self.slots.entry(id.clone()).or_default();
+        // A request in flight keeps its place; its result arrives soon.
+        if matches!(slot.state, Some(ResponseState::Sending { .. })) || slot.entry.as_ref() == Some(&entry) {
+            return;
+        }
+        let generation = self.generation;
+        let request_id = id.to_string();
+        let entry_id = entry.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move {
+                    let entry = store.load(&request_id, &entry_id)?;
+                    let sent_at = entry.sent_at;
+                    Ok::<_, std::io::Error>((exchange::prepare(entry), sent_at))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation
+                    || this.slots.get(&id).is_some_and(|s| matches!(s.state, Some(ResponseState::Sending { .. })))
+                {
+                    return;
+                }
+                match loaded {
+                    Ok((state, sent_at)) => this.put(id, state, Some(entry), Some(sent_at), cx),
+                    Err(err) => {
+                        let message = format!("Could not read this history entry: {err}").into();
+                        this.put(id, ResponseState::Failed { message, elapsed: Duration::ZERO }, Some(entry), None, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn clear_history(&mut self, cx: &mut Context<Self>) {
+        let (Some(store), Some(id)) = (self.store.clone(), self.current.clone()) else { return };
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let request_id = id.to_string();
+            let cleared = cx.background_spawn(async move { store.clear(&request_id) }).await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let slot = this.slots.entry(id).or_default();
+                slot.history = match cleared {
+                    Ok(()) => HistoryList::Loaded(Vec::new()),
+                    Err(err) => HistoryList::Failed(format!("Could not clear the history: {err}").into()),
+                };
+                slot.entry = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn start_ticker(&mut self, cx: &mut Context<Self>) {
         self.ticker = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(100)).await;
             let still_sending = this.update(cx, |this, cx| {
-                let sending = this.results.values().any(|s| matches!(s, ResponseState::Sending { .. }));
+                let sending =
+                    this.slots.values().any(|slot| matches!(slot.state, Some(ResponseState::Sending { .. })));
                 if sending {
                     cx.notify();
                 }
@@ -146,11 +323,16 @@ impl ResponseView {
             )
             .child(
                 div()
+                    .flex()
                     .text_xs()
                     .text_color(theme.text_muted)
                     .child(match (mode, body.hex_truncated) {
                         (BodyMode::Hex, true) => format!("{} lines (first 1 MB)", lines.len()),
                         _ => format!("{} lines", lines.len()),
+                    })
+                    .when(exchange.body_truncated, |this| {
+                        let limit = paralysis_history::MAX_BODY >> 20;
+                        this.child(format!(" · history kept the first {limit} MB"))
                     }),
             );
 
@@ -229,7 +411,6 @@ impl ResponseView {
         let theme = Theme::get(cx).clone();
         let response = &exchange.response;
         let request = &exchange.request;
-        let timing = response.timing;
 
         let section = |title: &str| {
             div()
@@ -241,10 +422,26 @@ impl ResponseView {
                 .child(title.to_uppercase())
         };
 
-        let total = timing.total.as_secs_f32().max(f32::EPSILON);
-        let bar = |label: &str, start: Duration, length: Duration| {
-            let left = start.as_secs_f32() / total;
-            let width = (length.as_secs_f32() / total).max(0.005);
+        // Every hop of a redirect chain on one time axis: the waterfall.
+        struct Hop<'a> {
+            status: u16,
+            method: &'a str,
+            url: &'a str,
+            timing: Timing,
+        }
+        let mut hops: Vec<Hop> = response
+            .redirects
+            .iter()
+            .map(|hop| Hop { status: hop.status, method: &hop.method, url: &hop.url, timing: hop.timing })
+            .collect();
+        hops.push(Hop { status: response.status, method: &response.method, url: &response.url, timing: response.timing });
+        let chained = hops.len() > 1;
+        let total = response.timing.total;
+        let axis = total.as_secs_f32().max(f32::EPSILON);
+
+        let bar = |label: &str, start: Duration, end: Duration, color: gpui::Hsla| {
+            let left = (start.as_secs_f32() / axis).clamp(0., 1.);
+            let width = (end.saturating_sub(start).as_secs_f32() / axis).max(0.004).min(1. - left);
             div()
                 .flex()
                 .items_center()
@@ -258,12 +455,76 @@ impl ResponseView {
                             .top_0()
                             .bottom_0()
                             .left(gpui::relative(left))
-                            .w(gpui::relative(width.min(1. - left)))
+                            .w(gpui::relative(width))
                             .rounded_sm()
-                            .bg(theme.accent),
+                            .bg(color),
                     ),
                 )
-                .child(div().w(px(80.)).flex_none().text_right().child(format_duration(length)))
+                .child(div().w(px(70.)).flex_none().text_right().child(format_duration(end.saturating_sub(start))))
+        };
+        let note = |label: &str, text: &str| {
+            div()
+                .flex()
+                .gap_2()
+                .py_0p5()
+                .child(div().w(px(110.)).flex_none().text_color(theme.text_muted).child(label.to_string()))
+                .child(div().text_color(theme.text_placeholder).child(text.to_string()))
+        };
+
+        let mut waterfall = div().flex().flex_col();
+        let last = hops.len() - 1;
+        for (ix, hop) in hops.iter().enumerate() {
+            let t = hop.timing;
+            if chained {
+                waterfall = waterfall.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .pt(if ix == 0 { px(0.) } else { px(6.) })
+                        .pb_0p5()
+                        .child(div().flex_none().text_color(theme.status_color(hop.status)).child(hop.status.to_string()))
+                        .child(div().flex_none().text_color(theme.text_muted).child(hop.method.to_string()))
+                        .child(div().min_w_0().truncate().child(hop.url.to_string())),
+                );
+            }
+            if t.reused_connection {
+                waterfall = waterfall.child(note("Connection", "reused: no DNS lookup, TCP connect or TLS handshake"));
+            } else {
+                waterfall = waterfall.children(
+                    [
+                        ("DNS lookup", t.dns, theme.phase_dns),
+                        ("TCP connect", t.connect, theme.phase_connect),
+                        ("TLS handshake", t.tls, theme.phase_tls),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, span, color)| span.map(|span| bar(label, span.start, span.end, color))),
+                );
+            }
+            waterfall = waterfall.child(bar("Waiting", t.connected(), t.headers, theme.phase_waiting));
+            if ix == last {
+                waterfall = waterfall.child(bar("Download", t.headers, t.total, theme.phase_download));
+            }
+        }
+        waterfall = waterfall.child(
+            div().mt_1().pt_1().border_t_1().border_color(theme.border).child(bar("Total", Duration::ZERO, total, theme.text_muted)),
+        );
+
+        let timing = response.timing;
+        let resolved = if !response.resolved.is_empty() {
+            response.resolved.iter().map(|ip| ip.to_string()).collect::<Vec<_>>().join(", ")
+        } else if timing.reused_connection {
+            "no lookup (connection reused)".to_string()
+        } else {
+            "no lookup (IP address)".to_string()
+        };
+        let connection = if timing.reused_connection {
+            "reused".to_string()
+        } else {
+            let phases: Vec<String> = [("DNS", timing.dns), ("TCP", timing.connect), ("TLS", timing.tls)]
+                .into_iter()
+                .filter_map(|(name, span)| span.map(|span| format!("{name} {}", format_duration(span.duration()))))
+                .collect();
+            format!("new ({})", phases.join(" + "))
         };
 
         let mut sent_headers: Vec<(String, String)> = request.headers.clone();
@@ -274,7 +535,7 @@ impl ResponseView {
             sent_headers.push(("Content-Length".into(), data.len().to_string()));
         }
 
-        let hops = response.redirects.iter().map(|hop| {
+        let redirect_rows = response.redirects.iter().map(|hop| {
             let location = hop
                 .headers
                 .iter()
@@ -293,32 +554,160 @@ impl ResponseView {
             .font_family(theme.font_mono.clone())
             .text_xs()
             .child(section("Timing"))
-            .child(bar("Waiting (TTFB)", Duration::ZERO, timing.headers))
-            .child(bar("Download", timing.headers, timing.download()))
-            .child(bar("Total", Duration::ZERO, timing.total))
-            .child(muted(&theme, "DNS, connect and TLS phases are not measured yet.").text_xs())
+            .child(waterfall)
+            .child(section("Connection"))
+            .child(key_value_rows(
+                &theme,
+                [
+                    ("Remote address".to_string(), response.remote_addr.map_or("unknown".to_string(), |a| a.to_string())),
+                    ("DNS".to_string(), resolved),
+                    ("Connection".to_string(), connection),
+                    ("HTTP version".to_string(), response.version.clone()),
+                ]
+                .into_iter(),
+            ))
             .child(section("Request"))
             .child(div().pb_1().child(format!("{} {}", request.method, exchange.sent_url())))
             .child(key_value_rows(&theme, sent_headers.into_iter()))
             .child(muted(&theme, "The client also sends User-Agent and, when needed, Accept-Encoding and Host.").text_xs())
             .when(!response.redirects.is_empty(), |this| {
-                this.child(section(&format!("Redirects ({})", response.redirects.len()))).children(hops)
+                this.child(section(&format!("Redirects ({})", response.redirects.len()))).children(redirect_rows)
             })
             .child(section("Response"))
             .child(key_value_rows(
                 &theme,
                 [
                     ("Final URL".to_string(), format!("{} {}", response.method, response.url)),
-                    ("Version".to_string(), response.version.clone()),
-                    (
-                        "Remote address".to_string(),
-                        response.remote_addr.map_or("unknown".to_string(), |addr| addr.to_string()),
-                    ),
                     ("Body size".to_string(), format_size(response.size())),
+                    ("Sent".to_string(), format_ago(exchange.sent_at)),
                 ]
                 .into_iter(),
             ));
         scroll_area("timeline", content).into_any_element()
+    }
+
+    fn render_history(&self, slot: Option<&Slot>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        if self.store.is_none() {
+            return div().p_3().child(muted(&theme, "History needs a workspace.")).into_any_element();
+        }
+        let list = match slot.map(|slot| &slot.history) {
+            None | Some(HistoryList::NotLoaded | HistoryList::Loading) => {
+                return div().p_3().child(muted(&theme, "Loading history…")).into_any_element();
+            }
+            Some(HistoryList::Failed(message)) => {
+                return div().p_3().child(div().text_sm().text_color(theme.error).child(message.clone())).into_any_element();
+            }
+            Some(HistoryList::Loaded(list)) => list,
+        };
+        if list.is_empty() {
+            return div().p_3().child(muted(&theme, "Nothing sent yet.")).into_any_element();
+        }
+        let shown = slot.and_then(|slot| slot.entry.as_deref());
+        let id = self.current.clone().unwrap_or_default();
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .py_1p5()
+            .text_xs()
+            .text_color(theme.text_muted)
+            .child(format!(
+                "{} {} · newest {} kept",
+                list.len(),
+                if list.len() == 1 { "send" } else { "sends" },
+                paralysis_history::LIMIT
+            ))
+            .child(
+                div()
+                    .id("clear-history")
+                    .px_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.surface_hover).text_color(theme.text))
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_history(cx)))
+                    .child("Clear"),
+            );
+
+        let rows = list.iter().enumerate().map(|(ix, summary)| {
+            let selected = shown == Some(summary.id.as_str());
+            let (badge, color) = match summary.status {
+                Some(status) => (status.to_string(), theme.status_color(status)),
+                None => ("ERR".to_string(), theme.error),
+            };
+            let detail = [summary.environment.clone(), summary.error.clone()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let entry = summary.id.clone();
+            let request_id = id.clone();
+            div()
+                .id(("history-entry", ix))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .px_3()
+                .py_1p5()
+                .border_b_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .when(selected, |this| this.bg(theme.surface_selected))
+                .when(!selected, |this| this.hover(|style| style.bg(theme.surface_hover)))
+                .on_click(cx.listener(move |this, _, _, cx| this.open_entry(request_id.clone(), entry.clone(), cx)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(36.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(color)
+                                .child(badge),
+                        )
+                        .child(div().flex_none().text_color(theme.text_muted).child(summary.method.clone()))
+                        .child(div().flex_1().min_w_0().truncate().child(summary.url.clone()))
+                        .child(div().flex_none().text_color(theme.text_muted).child(format_duration(summary.elapsed)))
+                        .when(summary.status.is_some(), |this| {
+                            this.child(div().flex_none().w(px(60.)).text_right().text_color(theme.text_muted).child(format_size(summary.size)))
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(80.))
+                                .text_right()
+                                .text_color(theme.text_muted)
+                                .child(format_ago(summary.sent_at)),
+                        ),
+                )
+                .when(!detail.is_empty(), |this| {
+                    this.child(div().pl(px(44.)).truncate().text_color(theme.text_placeholder).child(detail))
+                })
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(header)
+            .child(
+                div()
+                    .id("history")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .font_family(theme.font_mono.clone())
+                    .text_xs()
+                    .children(rows),
+            )
+            .into_any_element()
     }
 }
 
@@ -362,6 +751,19 @@ fn format_duration(duration: Duration) -> String {
     }
 }
 
+/// `just now`, `5 min ago`, `3 h ago`, `2 days ago`.
+fn format_ago(time: SystemTime) -> String {
+    let secs = SystemTime::now().duration_since(time).unwrap_or_default().as_secs();
+    match secs {
+        0..10 => "just now".to_string(),
+        10..60 => format!("{secs} s ago"),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86_400 => format!("{} h ago", secs / 3600),
+        86_400..172_800 => "yesterday".to_string(),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
 impl Render for ResponseView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
@@ -370,54 +772,21 @@ impl Render for ResponseView {
             div().flex().flex_col().size_full().items_center().justify_center().gap_2().p_6().child(content)
         };
 
-        let state = self.current.as_ref().and_then(|id| self.results.get(id));
-        let exchange = match state {
-            None => {
-                return centered(muted(&theme, "Send a request to see the response (⌘↩)").into_any_element());
-            }
-            Some(ResponseState::Sending { started }) => {
-                return centered(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_1()
-                        .child(div().text_color(theme.text).child(format!("Sending… {}", format_duration(started.elapsed()))))
-                        .child(muted(&theme, "⌘. to cancel"))
-                        .into_any_element(),
-                );
-            }
-            Some(ResponseState::Cancelled) => {
-                return centered(muted(&theme, "Request cancelled").into_any_element());
-            }
-            Some(ResponseState::Failed { message, elapsed }) => {
-                return centered(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_2()
-                        .max_w(px(520.))
-                        .child(div().font_weight(FontWeight::BOLD).text_color(theme.error).child("Request failed"))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_center()
-                                .font_family(theme.font_mono.clone())
-                                .text_color(theme.text)
-                                .child(message.clone()),
-                        )
-                        .when(!elapsed.is_zero(), |this| {
-                            this.child(muted(&theme, &format!("after {}", format_duration(*elapsed))))
-                        })
-                        .into_any_element(),
-                );
-            }
-            Some(ResponseState::Received(exchange)) => exchange.clone(),
+        let slot = self.current.as_ref().and_then(|id| self.slots.get(id));
+        let state = slot.and_then(|slot| slot.state.as_ref());
+        let history_len = match slot.map(|slot| &slot.history) {
+            Some(HistoryList::Loaded(list)) => list.len(),
+            _ => 0,
         };
+        if state.is_none() && history_len == 0 {
+            return centered(muted(&theme, "Send a request to see the response (⌘↩)").into_any_element()).into_any_element();
+        }
+        let exchange = match state {
+            Some(ResponseState::Received(exchange)) => Some(exchange.clone()),
+            _ => None,
+        };
+        let sent_at = slot.and_then(|slot| slot.sent_at);
 
-        let response = &exchange.response;
-        let reason = response.reason.unwrap_or("");
         let status_line = div()
             .flex()
             .items_center()
@@ -426,35 +795,54 @@ impl Render for ResponseView {
             .py_2()
             .border_b_1()
             .border_color(theme.border)
-            .text_sm()
-            .child(
-                div()
-                    .px_2()
-                    .rounded_md()
-                    .bg(theme.status_color(response.status).opacity(0.18))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.status_color(response.status))
-                    .child(format!("{} {reason}", response.status)),
-            )
-            .child(div().text_color(theme.text_muted).child(format_duration(response.timing.total)))
-            .child(div().text_color(theme.text_muted).child(format_size(response.size())))
-            .when(!response.redirects.is_empty(), |this| {
-                let n = response.redirects.len();
-                this.child(
-                    div()
-                        .text_color(theme.status_redirect)
-                        .child(format!("{n} redirect{}", if n == 1 { "" } else { "s" })),
-                )
-            });
+            .text_sm();
+        let badge = |text: String, color: gpui::Hsla| {
+            div().px_2().rounded_md().bg(color.opacity(0.18)).font_weight(FontWeight::BOLD).text_color(color).child(text)
+        };
+        let status_line = match state {
+            Some(ResponseState::Received(exchange)) => {
+                let response = &exchange.response;
+                status_line
+                    .child(badge(
+                        format!("{} {}", response.status, response.reason.unwrap_or("")),
+                        theme.status_color(response.status),
+                    ))
+                    .child(div().text_color(theme.text_muted).child(format_duration(response.timing.total)))
+                    .child(div().text_color(theme.text_muted).child(format_size(response.size())))
+                    .when(!response.redirects.is_empty(), |this| {
+                        let n = response.redirects.len();
+                        this.child(
+                            div()
+                                .text_color(theme.status_redirect)
+                                .child(format!("{n} redirect{}", if n == 1 { "" } else { "s" })),
+                        )
+                    })
+            }
+            Some(ResponseState::Sending { started }) => status_line
+                .child(div().text_color(theme.text).child(format!("Sending… {}", format_duration(started.elapsed()))))
+                .child(muted(&theme, "⌘. to cancel")),
+            Some(ResponseState::Failed { elapsed, .. }) => status_line
+                .child(badge("Failed".into(), theme.error))
+                .when(!elapsed.is_zero(), |this| {
+                    this.child(div().text_color(theme.text_muted).child(format!("after {}", format_duration(*elapsed))))
+                }),
+            Some(ResponseState::Cancelled) => status_line.child(muted(&theme, "Cancelled")),
+            None => status_line.child(muted(&theme, "Loading…")),
+        };
+        // Say when a finished send went out, which matters most for one from history.
+        let finished = matches!(state, Some(ResponseState::Received(_) | ResponseState::Failed { .. }));
+        let status_line = status_line.when_some(sent_at.filter(|_| finished), |this, sent_at| {
+            this.child(div().flex_1()).child(div().text_xs().text_color(theme.text_muted).child(format_ago(sent_at)))
+        });
 
         let count = |n: usize| if n == 0 { String::new() } else { format!(" {n}") };
         let labels = TABS.map(|tab| match tab {
             Tab::Body => "Body".to_string(),
-            Tab::Headers => format!("Headers{}", count(response.headers.len())),
-            Tab::Cookies => format!("Cookies{}", count(exchange.cookies.len())),
+            Tab::Headers => format!("Headers{}", count(exchange.as_ref().map_or(0, |e| e.response.headers.len()))),
+            Tab::Cookies => format!("Cookies{}", count(exchange.as_ref().map_or(0, |e| e.cookies.len()))),
             Tab::Timeline => "Timeline".to_string(),
             Tab::Asserts => "Asserts".to_string(),
-            Tab::History => "History".to_string(),
+            Tab::History => format!("History{}", count(history_len)),
         });
         let view = cx.entity().downgrade();
         let tabs = TabBar::new("response-tabs", labels)
@@ -467,13 +855,40 @@ impl Render for ResponseView {
                 .ok();
             });
 
-        let content = match self.active_tab {
-            Tab::Body => self.render_body(&exchange, cx),
-            Tab::Headers => self.render_headers(&exchange, cx),
-            Tab::Cookies => self.render_cookies(&exchange, cx),
-            Tab::Timeline => self.render_timeline(&exchange, cx),
-            Tab::Asserts => div().p_3().child(muted(&theme, "Asserts are not implemented yet.")).into_any_element(),
-            Tab::History => div().p_3().child(muted(&theme, "History is not implemented yet.")).into_any_element(),
+        let content = match (self.active_tab, state, &exchange) {
+            (Tab::History, _, _) => self.render_history(slot, cx),
+            (Tab::Asserts, _, _) => div().p_3().child(muted(&theme, "Asserts are not implemented yet.")).into_any_element(),
+            (Tab::Body, _, Some(exchange)) => self.render_body(exchange, cx),
+            (Tab::Headers, _, Some(exchange)) => self.render_headers(exchange, cx),
+            (Tab::Cookies, _, Some(exchange)) => self.render_cookies(exchange, cx),
+            (Tab::Timeline, _, Some(exchange)) => self.render_timeline(exchange, cx),
+            (_, Some(ResponseState::Failed { message, .. }), _) => centered(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .max_w(px(520.))
+                    .child(div().font_weight(FontWeight::BOLD).text_color(theme.error).child("Request failed"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_center()
+                            .font_family(theme.font_mono.clone())
+                            .text_color(theme.text)
+                            .child(message.clone()),
+                    )
+                    .into_any_element(),
+            )
+            .into_any_element(),
+            (_, Some(ResponseState::Sending { .. }), _) => {
+                centered(muted(&theme, "Waiting for the response…").into_any_element()).into_any_element()
+            }
+            (_, Some(ResponseState::Cancelled), _) => {
+                centered(muted(&theme, "Request cancelled").into_any_element()).into_any_element()
+            }
+            _ => centered(muted(&theme, "Pick a response in History, or send the request (⌘↩)").into_any_element())
+                .into_any_element(),
         };
 
         div()
@@ -483,5 +898,6 @@ impl Render for ResponseView {
             .child(status_line)
             .child(tabs)
             .child(div().flex().flex_col().flex_1().min_h_0().child(content))
+            .into_any_element()
     }
 }
