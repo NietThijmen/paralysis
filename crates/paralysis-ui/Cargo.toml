@@ -8,6 +8,7 @@ description = "GPUI front end for Paralysis"
 gpui.workspace = true
 paralysis-history.workspace = true
 paralysis-http.workspace = true
+paralysis-import.workspace = true
 paralysis-resolve.workspace = true
 paralysis-vars.workspace = true
 paralysis-script.workspace = true

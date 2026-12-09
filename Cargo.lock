@@ -4049,6 +4049,7 @@ dependencies = [
  "clap",
  "paralysis-history",
  "paralysis-http",
+ "paralysis-import",
  "paralysis-resolve",
  "paralysis-workspace",
  "serde_json",
@@ -4077,6 +4078,18 @@ dependencies = [
  "tokio",
  "tower-layer",
  "tower-service",
+]
+
+[[package]]
+name = "paralysis-import"
+version = "0.1.0"
+dependencies = [
+ "indexmap",
+ "paralysis-http",
+ "paralysis-workspace",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
 ]
 
 [[package]]
@@ -4126,6 +4139,7 @@ dependencies = [
  "notify-debouncer-full",
  "paralysis-history",
  "paralysis-http",
+ "paralysis-import",
  "paralysis-resolve",
  "paralysis-script",
  "paralysis-vars",

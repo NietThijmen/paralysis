@@ -22,7 +22,7 @@ use indexmap::IndexMap;
 use serde_yaml_ng::Value;
 
 pub use config::{Config, Defaults, HistorySettings, Variable};
-pub use local::{CachedToken, Secrets, State};
+pub use local::{CachedToken, CookieJar, Secrets, State, StoredCookie};
 pub use options::Options;
 pub use request::{
     ApiKeyIn, Auth, AuthKind, BodyKind, FormPart, KeyValue, Method, OAuth2, OAuthGrant, Request, RequestBody, Script,

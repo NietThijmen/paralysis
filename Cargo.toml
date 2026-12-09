@@ -35,6 +35,7 @@ rhai = { version = "1.27", features = ["sync", "serde", "no_module"] }
 paralysis-history = { path = "crates/paralysis-history" }
 paralysis-cli = { path = "crates/paralysis-cli" }
 paralysis-http = { path = "crates/paralysis-http" }
+paralysis-import = { path = "crates/paralysis-import" }
 paralysis-resolve = { path = "crates/paralysis-resolve" }
 paralysis-script = { path = "crates/paralysis-script" }
 paralysis-ui = { path = "crates/paralysis-ui" }

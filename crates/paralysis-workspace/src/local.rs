@@ -137,7 +137,7 @@ impl State {
         write_yaml(&State::path(workspace_dir), self, "")
     }
 
-    fn env_key(environment: Option<&str>) -> &str {
+    pub(crate) fn env_key(environment: Option<&str>) -> &str {
         environment.unwrap_or(NO_ENVIRONMENT)
     }
 
@@ -209,5 +209,66 @@ mod tests {
         let (broken, err) = State::load(temp.path());
         assert!(err.is_some());
         assert_eq!(broken, State::default());
+    }
+}
+
+/// One cookie in the jar.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredCookie {
+    pub name: String,
+    pub value: String,
+    /// The host it belongs to, lowercase, without a leading dot.
+    pub domain: String,
+    /// Sent only to `domain` itself, not its subdomains (no `Domain` attribute).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub host_only: bool,
+    pub path: String,
+    /// Unix seconds; `None` for a session cookie.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub secure: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub http_only: bool,
+}
+
+/// `local/cookies.yaml`: cookies set by responses, per environment ([`NO_ENVIRONMENT`]
+/// when none is selected), sent back on matching requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CookieJar {
+    pub environments: IndexMap<String, Vec<StoredCookie>>,
+}
+
+impl CookieJar {
+    pub fn path(workspace_dir: &Path) -> PathBuf {
+        local_dir(workspace_dir).join("cookies.yaml")
+    }
+
+    pub fn load(workspace_dir: &Path) -> Result<Self, Error> {
+        read_yaml(&Self::path(workspace_dir))
+    }
+
+    pub fn save(&self, workspace_dir: &Path) -> Result<(), Error> {
+        write_yaml(
+            &Self::path(workspace_dir),
+            self,
+            "# Cookies set by responses, per environment. Not committed; delete to clear.\n",
+        )
+    }
+
+    /// The cookies of `environment`.
+    pub fn cookies(&self, environment: Option<&str>) -> &[StoredCookie] {
+        self.environments.get(State::env_key(environment)).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn cookies_mut(&mut self, environment: Option<&str>) -> &mut Vec<StoredCookie> {
+        self.environments.entry(State::env_key(environment).to_string()).or_default()
+    }
+
+    /// Forget the cookies of `environment`.
+    pub fn clear(&mut self, environment: Option<&str>) {
+        self.environments.shift_remove(State::env_key(environment));
     }
 }

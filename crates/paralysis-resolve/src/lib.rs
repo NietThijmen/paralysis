@@ -10,6 +10,7 @@
 pub mod auth;
 mod body;
 pub mod chain;
+pub mod cookies;
 
 use std::fmt;
 use std::sync::Arc;
@@ -71,11 +72,14 @@ pub struct Context<'a> {
     pub runtime: Option<&'a IndexMap<String, String>>,
     /// For `{{ response.<id>... }}`.
     pub responses: Option<Arc<dyn Responses>>,
+    /// The environment's cookies; matching ones are sent unless the request sets a
+    /// `Cookie` header itself.
+    pub cookies: Option<&'a [paralysis_workspace::StoredCookie]>,
 }
 
 impl<'a> Context<'a> {
     pub fn new(workspace: &'a Workspace, request: &'a Request) -> Self {
-        Self { workspace, request, environment: None, runtime: None, responses: None }
+        Self { workspace, request, environment: None, runtime: None, responses: None, cookies: None }
     }
 
     /// The variables of this request.
@@ -164,6 +168,42 @@ pub fn effective_auth<'a>(workspace: &'a Workspace, request: &'a Request) -> (&'
         .rev()
         .find(|(_, settings)| settings.auth.kind != AuthKind::Inherit)
         .map_or((&request.auth, None), |(id, settings)| (&settings.auth, Some(id.to_string())))
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+fn jar_header(jar: &[paralysis_workspace::StoredCookie], url: &str) -> Option<String> {
+    cookies::header(jar, url, unix_now())
+}
+
+/// The `Set-Cookie` headers of a response (every hop), with the URL that sent each.
+pub fn set_cookies(response: &HttpResponse) -> Vec<(String, String)> {
+    let hops = response.redirects.iter().map(|hop| (hop.url.as_str(), &hop.headers));
+    hops.chain(std::iter::once((response.url.as_str(), &response.headers)))
+        .flat_map(|(url, headers)| {
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                .map(move |(_, value)| (url.to_string(), value.clone()))
+        })
+        .collect()
+}
+
+/// Put cookies from [`set_cookies`] into `jar`, dropping expired ones.
+pub fn store_cookies(jar: &mut Vec<paralysis_workspace::StoredCookie>, set: &[(String, String)]) {
+    let now = unix_now();
+    for (url, header) in set {
+        cookies::store(jar, url, header, now);
+    }
+    cookies::prune(jar, now);
+}
+
+/// The history of `workspace`, with the limits from `history:` in `config.yaml`.
+pub fn history(workspace: &Workspace) -> History {
+    let settings = workspace.config.history;
+    History::new(&workspace.dir).with_limits(settings.keep, usize::try_from(settings.max_body).unwrap_or(usize::MAX))
 }
 
 /// Resolve `ctx.request` into a request the HTTP layer can send.
@@ -268,6 +308,13 @@ pub fn prepare(ctx: &Context) -> Result<Prepared, PrepareError> {
     // Body and options
     http.body = body::encode(&request.body, &scope, workspace.project_dir())?;
     http.options = options(request, workspace);
+
+    if let Some(jar) = ctx.cookies {
+        let has_cookie = http.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+        if let Some(value) = jar_header(jar, &http.url).filter(|_| !has_cookie) {
+            http.headers.push(("Cookie".into(), value));
+        }
+    }
 
     let pre_scripts = paralysis_script::collect(workspace, request, Stage::Pre).map_err(PrepareError::Invalid)?;
     let post_scripts = paralysis_script::collect(workspace, request, Stage::Post).map_err(PrepareError::Invalid)?;

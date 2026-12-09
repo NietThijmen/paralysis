@@ -50,7 +50,6 @@ pub enum EditorEvent {
     /// The open request was edited. `dirty` is false when the edits were undone.
     Edited { id: String, dirty: bool },
     /// A curl command was pasted into the URL bar.
-    #[allow(dead_code)] // TODO(curl import): handled in the next phase
     PastedCurl(String),
     /// A value was entered for a `!secret` variable, for `local/secrets.yaml`.
     SetSecret { name: String, value: String },
@@ -194,7 +193,9 @@ fn rows_to_parts(rows: &[KeyValue], previous: &[FormPart]) -> Vec<FormPart> {
 impl RequestEditor {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let inputs = Inputs {
-            url: input(cx, "https://example.com/path or /relative, or paste a curl command"),
+            url: cx.new(|cx| {
+                TextInput::new(cx).placeholder("https://example.com/path or /relative, or paste a curl command").intercept_paste()
+            }),
             token: input(cx, "token or {{ variable }}"),
             username: input(cx, "username"),
             password: input(cx, "password"),
@@ -225,7 +226,19 @@ impl RequestEditor {
 
         let mut subscriptions = Vec::new();
         for input in inputs.all() {
-            subscriptions.push(cx.subscribe(input, |this, _, _: &TextInputEvent, cx| this.sync_from_inputs(cx)));
+            subscriptions.push(cx.subscribe(input, |this, input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed => this.sync_from_inputs(cx),
+                // Only the URL bar intercepts pastes: a curl command becomes the request.
+                TextInputEvent::Pasted(text) => {
+                    if text.trim_start().starts_with("curl ") && this.draft.is_some() {
+                        cx.emit(EditorEvent::PastedCurl(text.clone()));
+                    } else {
+                        // A URL is one line.
+                        let text = text.replace(['\n', '\r'], "");
+                        input.update(cx, |input, cx| input.insert(&text, cx));
+                    }
+                }
+            }));
         }
         for table in [&tables.query, &tables.headers, &tables.parts, &tables.vars, &tables.extract] {
             subscriptions.push(cx.subscribe(table, |this, _, _: &KeyValueEvent, cx| this.sync_from_inputs(cx)));
@@ -278,7 +291,6 @@ impl RequestEditor {
 
     /// Replace the open request with `request` as an edit (after a curl import), so
     /// the change shows as unsaved.
-    #[allow(dead_code)] // TODO(curl import): used in the next phase
     pub fn replace_draft(&mut self, request: Request, cx: &mut Context<Self>) {
         if self.draft.is_none() {
             return;
@@ -474,11 +486,6 @@ impl RequestEditor {
         }
     }
 
-    #[allow(dead_code)] // TODO(curl import): used in the next phase
-    pub fn url_input(&self) -> &Entity<TextInput> {
-        &self.inputs.url
-    }
-
     fn load_inputs(&mut self, request: &Request, cx: &mut Context<Self>) {
         let set = |input: &Entity<TextInput>, text: &str, cx: &mut Context<Self>| {
             input.update(cx, |input, cx| input.set_text(text.to_string(), cx));
@@ -528,13 +535,6 @@ impl RequestEditor {
         let text = |input: &Entity<TextInput>| input.read(cx).text().to_string();
         let i = &self.inputs;
         let url = text(&i.url);
-        if url.trim_start().starts_with("curl ") {
-            // Restore the URL; the app turns the command into a request.
-            i.url.update(cx, |input, cx| input.set_text(draft.url.clone(), cx));
-            self.draft = Some(draft);
-            cx.emit(EditorEvent::PastedCurl(url));
-            return;
-        }
         draft.url = url;
         draft.auth.token = text(&i.token);
         draft.auth.username = text(&i.username);

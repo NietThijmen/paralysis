@@ -174,7 +174,7 @@ fn xml(text: &str) -> Spans {
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if text[i..].starts_with("<!--") {
+        if bytes[i..].starts_with(b"<!--") {
             let end = text[i..].find("-->").map_or(bytes.len(), |e| i + e + 3);
             out.push((i..end, Token::Comment));
             i = end;
@@ -303,7 +303,7 @@ pub fn format_xml(text: &str) -> Result<String, String> {
             let tag = &rest[..end];
             let piece = if tag.starts_with("</") {
                 Piece::Close(tag)
-            } else if tag.ends_with("/>") || tag.starts_with("<?") || tag.starts_with("<!") {
+            } else if tag.ends_with("/>") || tag.starts_with("<?") || tag.starts_with("<!") || is_void(tag) {
                 Piece::Empty(tag)
             } else {
                 Piece::Open(tag)
@@ -352,6 +352,14 @@ pub fn format_xml(text: &str) -> Result<String, String> {
         i += 1;
     }
     Ok(out.trim_end().to_string())
+}
+
+/// HTML elements that never have a closing tag.
+fn is_void(tag: &str) -> bool {
+    const VOID: [&str; 14] =
+        ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
+    let name: String = tag[1..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    VOID.contains(&name.as_str())
 }
 
 /// Re-indent a GraphQL document: one field per line, two spaces per level.
@@ -507,12 +515,29 @@ mod tests {
     }
 
     #[test]
+    fn handles_non_ascii_text() {
+        // Every byte offset is visited; none may slice inside a character.
+        let text = "<p title=\"é\">Paralysis — ünïcode ✓ {{ naïve }}</p><!-- ç --> \"ß\": 1 # ü\n日本 query { ñ }";
+        for language in [Language::Plain, Language::Json, Language::Xml, Language::GraphQl] {
+            for (range, _) in spans(language, text, None) {
+                assert!(text.is_char_boundary(range.start) && text.is_char_boundary(range.end), "{language:?} {range:?}");
+            }
+        }
+        format_xml(text).ok();
+        format_graphql(text);
+    }
+
+    #[test]
     fn formats_xml() {
         assert_eq!(
             format_xml("<?xml version=\"1.0\"?><a><b x=\"1\">text</b><c/><d></d></a>").unwrap(),
             "<?xml version=\"1.0\"?>\n<a>\n  <b x=\"1\">text</b>\n  <c/>\n  <d></d>\n</a>"
         );
         assert!(format_xml("<a").is_err());
+        assert_eq!(
+            format_xml("<!DOCTYPE html><html><head><meta charset=utf-8><title>T</title></head><body><br><p>x</p></body></html>").unwrap(),
+            "<!DOCTYPE html>\n<html>\n  <head>\n    <meta charset=utf-8>\n    <title>T</title>\n  </head>\n  <body>\n    <br>\n    <p>x</p>\n  </body>\n</html>"
+        );
     }
 
     #[test]

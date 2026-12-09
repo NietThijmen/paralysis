@@ -1,0 +1,15 @@
+[package]
+name = "paralysis-import"
+version.workspace = true
+edition.workspace = true
+description = "Import requests from curl, OpenAPI and Insomnia, and export them as curl"
+
+[dependencies]
+indexmap.workspace = true
+paralysis-http.workspace = true
+paralysis-workspace.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

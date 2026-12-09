@@ -14,6 +14,8 @@ actions!(
         ToggleAutosave,
         CloseOverlay,
         FocusFilter,
+        CopyAsCurl,
+        CopyAsCurlRaw,
     ]
 );
 
@@ -35,6 +37,7 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("secondary-shift-n", NewFolder, Some(WORKSPACE_CONTEXT)),
         KeyBinding::new("secondary-f", FocusFilter, Some(WORKSPACE_CONTEXT)),
         KeyBinding::new("escape", CloseOverlay, Some(WORKSPACE_CONTEXT)),
+        KeyBinding::new("secondary-shift-c", CopyAsCurl, Some(WORKSPACE_CONTEXT)),
     ]);
 
     cx.set_menus(vec![
@@ -53,6 +56,9 @@ pub(crate) fn init(cx: &mut App) {
                 MenuItem::action("New Folder", NewFolder),
                 MenuItem::action("Save", SaveRequest),
                 MenuItem::action("Toggle Autosave", ToggleAutosave),
+                MenuItem::separator(),
+                MenuItem::action("Copy as curl", CopyAsCurl),
+                MenuItem::action("Copy as curl with {{ variables }}", CopyAsCurlRaw),
                 MenuItem::separator(),
                 MenuItem::action("Send", SendRequest),
                 MenuItem::action("Cancel", CancelRequest),

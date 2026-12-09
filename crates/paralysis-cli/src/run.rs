@@ -11,7 +11,7 @@ use clap::{Args, ValueEnum};
 use paralysis_history::{Entry, History};
 use paralysis_http::{Body, HttpClient, HttpRequest, HttpResponse, Timing};
 use paralysis_resolve::{execute, prepare, Context, Executed, PendingAuth, StoredResponses};
-use paralysis_workspace::{State, TreeNode, Workspace};
+use paralysis_workspace::{CookieJar, State, TreeNode, Workspace};
 
 use crate::output::{self, out, Style};
 use crate::{targets, EXIT_REQUEST_FAILED};
@@ -112,6 +112,8 @@ pub(crate) struct Session<'a> {
     environment: Option<String>,
     state: State,
     state_changed: bool,
+    cookies: CookieJar,
+    cookies_changed: bool,
     history: History,
     client: HttpClient,
     runtime: tokio::runtime::Runtime,
@@ -135,8 +137,23 @@ impl<'a> Session<'a> {
             .build()
             .map_err(|err| format!("cannot start the async runtime: {err}"))?;
         let client = HttpClient::new().map_err(|err| format!("cannot set up the HTTP client: {err}"))?;
-        let history = History::new(&workspace.dir);
-        Ok(Self { workspace, args, environment, state, state_changed: false, history, client, runtime })
+        let history = paralysis_resolve::history(workspace);
+        let cookies = CookieJar::load(&workspace.dir).unwrap_or_else(|err| {
+            eprintln!("paralysis: warning: {err}");
+            CookieJar::default()
+        });
+        Ok(Self {
+            workspace,
+            args,
+            environment,
+            state,
+            state_changed: false,
+            cookies,
+            cookies_changed: false,
+            history,
+            client,
+            runtime,
+        })
     }
 
     /// Prepare and send the request in `node`.
@@ -151,6 +168,7 @@ impl<'a> Session<'a> {
             environment: env,
             runtime: self.state.runtime(env),
             responses: Some(Arc::new(StoredResponses(self.history.clone()))),
+            cookies: Some(self.cookies.cookies(env)),
             ..Context::new(self.workspace, request)
         };
         let mut prepared = prepare(&ctx).map_err(|err| err.to_string())?;
@@ -179,6 +197,13 @@ impl<'a> Session<'a> {
             self.state.set_runtime(env, name, value.clone());
             self.state_changed = true;
         }
+        if let Ok(response) = &executed.result {
+            let set = paralysis_resolve::set_cookies(response);
+            if !set.is_empty() {
+                paralysis_resolve::store_cookies(self.cookies.cookies_mut(env), &set);
+                self.cookies_changed = true;
+            }
+        }
         self.record(&request.id, sent_at, &executed, elapsed);
         Ok(Sent { executed, elapsed })
     }
@@ -196,6 +221,11 @@ impl<'a> Session<'a> {
     }
 
     fn save_state(&self) {
+        if self.cookies_changed {
+            if let Err(err) = self.cookies.save(&self.workspace.dir) {
+                eprintln!("paralysis: warning: {err}");
+            }
+        }
         if self.state_changed {
             if let Err(err) = self.state.save(&self.workspace.dir) {
                 eprintln!("paralysis: warning: {err}");
@@ -205,7 +235,7 @@ impl<'a> Session<'a> {
 }
 
 /// `--env`, else the environment selected in the app, else the default.
-fn environment(workspace: &Workspace, state: &State, flag: Option<&str>) -> Result<Option<String>, String> {
+pub(crate) fn environment(workspace: &Workspace, state: &State, flag: Option<&str>) -> Result<Option<String>, String> {
     if let Some(name) = flag {
         return match workspace.environment(name) {
             Some(env) => Ok(Some(env.name.clone())),

@@ -13,7 +13,8 @@
 //! ```
 //!
 //! The JSON is small, so a request's list is read without touching the bodies. Only
-//! the newest [`LIMIT`] entries of a request are kept.
+//! the newest entries of a request are kept ([`LIMIT`] unless set with
+//! [`History::with_limits`], from `history:` in `config.yaml`).
 
 use std::fs;
 use std::io::{self, Write};
@@ -25,15 +26,18 @@ use base64::Engine;
 use paralysis_http::{Body, HttpRequest, HttpResponse, RedirectHop, RequestOptions, Span, Timing};
 use serde::{Deserialize, Serialize};
 
-/// Entries kept per request; older ones are deleted when a new one is recorded.
+/// Entries kept per request by default; older ones are deleted when a new one is
+/// recorded.
 pub const LIMIT: usize = 50;
-/// Response bodies are stored up to this size.
+/// Response bodies are stored up to this size by default.
 pub const MAX_BODY: usize = 10 << 20;
 
 /// The history folder of one workspace.
 #[derive(Clone, Debug)]
 pub struct History {
     dir: PathBuf,
+    keep: usize,
+    max_body: usize,
 }
 
 /// One send, as stored.
@@ -51,7 +55,7 @@ pub struct Entry {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Outcome {
-    /// When loaded, the body is cut at [`MAX_BODY`] if it was larger;
+    /// When loaded, the body is what was stored, cut at the history's body limit;
     /// [`Entry::body_truncated`] says so.
     Response { response: HttpResponse, body_truncated: bool },
     Failed { message: String, elapsed: Duration },
@@ -103,7 +107,24 @@ pub struct Summary {
 impl History {
     /// The history of the workspace in `workspace_dir`, a `.paralysis/` folder.
     pub fn new(workspace_dir: &Path) -> Self {
-        Self { dir: workspace_dir.join("local").join("history") }
+        Self { dir: workspace_dir.join("local").join("history"), keep: LIMIT, max_body: MAX_BODY }
+    }
+
+    /// Keep `keep` entries per request (at least one) and store bodies up to `max_body` bytes.
+    pub fn with_limits(mut self, keep: usize, max_body: usize) -> Self {
+        self.keep = keep.max(1);
+        self.max_body = max_body;
+        self
+    }
+
+    /// Entries kept per request.
+    pub fn keep(&self) -> usize {
+        self.keep
+    }
+
+    /// The largest body stored, in bytes.
+    pub fn max_body(&self) -> usize {
+        self.max_body
     }
 
     pub fn dir(&self) -> &Path {
@@ -111,7 +132,7 @@ impl History {
     }
 
     /// Store `entry` as the newest entry of `request_id`, and forget entries beyond
-    /// [`LIMIT`].
+    /// the limit.
     pub fn record(&self, request_id: &str, entry: &Entry) -> io::Result<Summary> {
         let dir = self.request_dir(request_id)?;
         fs::create_dir_all(&dir)?;
@@ -120,7 +141,7 @@ impl History {
         let stored = Stored::from_entry(entry);
         if let Outcome::Response { response, .. } = &entry.outcome {
             if !response.body.is_empty() {
-                let body = &response.body[..response.body.len().min(MAX_BODY)];
+                let body = &response.body[..response.body.len().min(self.max_body)];
                 fs::write(dir.join(format!("{id}.body")), body)?;
             }
         }
@@ -185,7 +206,7 @@ impl History {
 
     fn prune(&self, dir: &Path) -> io::Result<()> {
         let ids = entry_ids(dir)?;
-        for id in &ids[..ids.len().saturating_sub(LIMIT)] {
+        for id in &ids[..ids.len().saturating_sub(self.keep)] {
             remove_entry(dir, id)?;
         }
         Ok(())

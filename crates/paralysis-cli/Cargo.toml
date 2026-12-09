@@ -2,12 +2,13 @@
 name = "paralysis-cli"
 version.workspace = true
 edition.workspace = true
-description = "Headless commands for Paralysis: init, list, run and env"
+description = "Headless commands for Paralysis: init, list, run, env, vars, import and export"
 
 [dependencies]
 clap.workspace = true
 paralysis-history.workspace = true
 paralysis-http.workspace = true
+paralysis-import.workspace = true
 paralysis-resolve.workspace = true
 paralysis-workspace.workspace = true
 serde_json.workspace = true

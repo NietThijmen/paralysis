@@ -88,6 +88,23 @@ impl Workspace {
         Ok(saved)
     }
 
+    /// Save `request` (e.g. an imported one) as a new file `stem` in `folder`, taking
+    /// `stem-2` and so on when the name is used. Its id and file are set here.
+    pub fn add_request(&mut self, folder: &str, stem: &str, mut request: Request) -> Result<Request, Error> {
+        let dir = self.folder_path(folder);
+        check_stem(stem).map_err(|message| Error::Invalid { path: dir.clone(), message })?;
+        let stem = free_stem(&dir, stem);
+        let id = join_id(folder, &stem);
+        if request.name.is_empty() || request.name == request::default_name(&request.id) {
+            request.name = request::default_name(&id).to_string();
+        }
+        request.id = id;
+        request.file = dir.join(format!("{stem}.yaml"));
+        let saved = self.save_request(&request)?;
+        self.reload()?;
+        Ok(saved)
+    }
+
     /// Create folder `stem` in `parent`. Returns its id.
     pub fn create_folder(&mut self, parent: &str, stem: &str) -> Result<String, Error> {
         let dir = self.folder_path(parent);

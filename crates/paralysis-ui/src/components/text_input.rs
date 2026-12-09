@@ -127,6 +127,9 @@ pub(crate) fn init(cx: &mut App) {
 pub enum TextInputEvent {
     /// The user changed the text. Not emitted by [`TextInput::set_text`].
     Changed,
+    /// Text was pasted into an input made with [`TextInput::intercept_paste`]; it was
+    /// not inserted. The owner inserts it with [`TextInput::insert`] or uses it.
+    Pasted(String),
 }
 
 struct Snapshot {
@@ -147,6 +150,7 @@ pub struct TextInput {
     placeholder: SharedString,
     multiline: bool,
     borderless: bool,
+    intercept_paste: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -182,6 +186,7 @@ impl TextInput {
             placeholder: SharedString::default(),
             multiline: false,
             borderless: false,
+            intercept_paste: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -245,6 +250,17 @@ impl TextInput {
     pub fn multiline(mut self) -> Self {
         self.multiline = true;
         self
+    }
+
+    /// Hand pasted text to the owner as [`TextInputEvent::Pasted`] instead of inserting it.
+    pub fn intercept_paste(mut self) -> Self {
+        self.intercept_paste = true;
+        self
+    }
+
+    /// Insert `text` at the cursor, replacing the selection, as typing would.
+    pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.edit(self.selected_range.clone(), text, false, cx);
     }
 
     /// Drop the border and background, for inputs inside table cells.
@@ -660,7 +676,11 @@ impl TextInput {
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.edit(self.selected_range.clone(), &text, false, cx);
+            if self.intercept_paste {
+                cx.emit(TextInputEvent::Pasted(text));
+            } else {
+                self.edit(self.selected_range.clone(), &text, false, cx);
+            }
         }
     }
 

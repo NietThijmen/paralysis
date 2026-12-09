@@ -1,4 +1,5 @@
-//! The headless side of Paralysis: `init`, `list`, `run` and `env`.
+//! The headless side of Paralysis: `init`, `list`, `run`, `env`, `vars`, `import`
+//! and `export`.
 //!
 //! The binary parses its arguments with [`parse`]. With no subcommand it opens the GUI,
 //! which this crate knows nothing about: [`Invocation::Gui`] hands the start folder
@@ -7,6 +8,7 @@
 mod output;
 mod run;
 mod targets;
+mod transfer;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -72,6 +74,39 @@ enum Command {
     /// Runtime variables set by `extract` and scripts.
     #[command(subcommand)]
     Vars(VarsCommand),
+    /// Add requests from another tool.
+    #[command(subcommand)]
+    Import(ImportCommand),
+    /// Print a request in another tool's format.
+    #[command(subcommand)]
+    Export(ExportCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum ImportCommand {
+    /// Save a curl command as a request; prints the new request's id.
+    Curl {
+        /// The command, quoted as one argument, or `-` to read it from stdin.
+        command: String,
+        /// A folder (`users/`) or a request id (`users/create`) [default: named after the URL, in the root].
+        #[arg(long, value_name = "ID")]
+        into: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ExportCommand {
+    /// Print a request as a curl command.
+    Curl {
+        /// A request id such as `auth/basic`.
+        request: String,
+        /// Resolve variables for this environment instead of the selected one.
+        #[arg(short, long, value_name = "NAME", conflicts_with = "raw")]
+        env: Option<String>,
+        /// Keep `{{ variables }}` as written instead of resolving them.
+        #[arg(long)]
+        raw: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -140,6 +175,12 @@ impl Command {
             Command::Vars(VarsCommand::List { env }) => load(start).and_then(|ws| vars_list(&ws, env)),
             Command::Vars(VarsCommand::Clear { env, all }) => load(start).and_then(|ws| vars_clear(&ws, env, all)),
             Command::Run(args) => load(start).and_then(|ws| run::run(&ws, &args)),
+            Command::Import(ImportCommand::Curl { command, into }) => {
+                load(start).and_then(|mut ws| transfer::import_curl(&mut ws, &command, into.as_deref()))
+            }
+            Command::Export(ExportCommand::Curl { request, env, raw }) => {
+                load(start).and_then(|ws| transfer::export_curl(&ws, &request, env.as_deref(), raw))
+            }
         };
         result.unwrap_or_else(|message| fail(&message))
     }

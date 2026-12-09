@@ -7,10 +7,11 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use gpui::SharedString;
+use gpui::{Image, ImageFormat, SharedString};
 use paralysis_history::{Entry, Outcome};
 use paralysis_http::{HttpRequest, HttpResponse};
 
+use crate::code::{self, Language};
 use crate::response_view::ResponseState;
 
 /// Lines longer than this are broken up for display, so a minified megabyte of JSON
@@ -65,48 +66,109 @@ impl Exchange {
 pub enum BodyFormat {
     Empty,
     Json,
+    /// XML or HTML.
+    Markup,
     Text,
+    Image,
     Binary,
 }
 
+pub type Lines = Arc<Vec<SharedString>>;
+
 pub struct PreparedBody {
     pub format: BodyFormat,
-    /// Pretty-printed lines, for JSON.
-    pub pretty: Option<Vec<SharedString>>,
+    /// Colors for the lines of `pretty` and `raw`.
+    pub language: Language,
+    /// Pretty-printed lines, for JSON and markup.
+    pub pretty: Option<Lines>,
     /// The body as text, for anything that is valid UTF-8.
-    pub raw: Option<Vec<SharedString>>,
-    pub hex: Vec<SharedString>,
+    pub raw: Option<Lines>,
+    pub hex: Lines,
     /// True when the hex view stops before the end of the body.
     pub hex_truncated: bool,
+    /// The parsed document, for the JSON filter.
+    pub json: Option<Arc<serde_json::Value>>,
+    /// The picture, for image responses.
+    pub image: Option<Arc<Image>>,
+}
+
+/// The image format of a content type GPUI can draw.
+fn image_format(content_type: &str) -> Option<ImageFormat> {
+    let mime = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    Some(match mime.as_str() {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+        "image/gif" => ImageFormat::Gif,
+        "image/webp" => ImageFormat::Webp,
+        "image/svg+xml" => ImageFormat::Svg,
+        "image/bmp" => ImageFormat::Bmp,
+        "image/tiff" => ImageFormat::Tiff,
+        _ => return None,
+    })
 }
 
 impl PreparedBody {
     pub fn new(body: &[u8], content_type: Option<&str>) -> Self {
         let hex_truncated = body.len() > MAX_HEX_BYTES;
-        let hex = hex_lines(&body[..body.len().min(MAX_HEX_BYTES)]);
-        if body.is_empty() {
-            return Self { format: BodyFormat::Empty, pretty: None, raw: None, hex, hex_truncated };
-        }
-        let Ok(text) = std::str::from_utf8(body) else {
-            return Self { format: BodyFormat::Binary, pretty: None, raw: None, hex, hex_truncated };
-        };
-
-        let looks_json = content_type.is_some_and(|ct| ct.contains("json"))
-            || matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'['));
-        let pretty = looks_json
-            .then(|| serde_json::from_str::<serde_json::Value>(text).ok())
-            .flatten()
-            .and_then(|value| serde_json::to_string_pretty(&value).ok())
-            .map(|pretty| display_lines(&pretty));
-
-        Self {
-            format: if pretty.is_some() { BodyFormat::Json } else { BodyFormat::Text },
-            pretty,
-            raw: Some(display_lines(text)),
+        let hex = Arc::new(hex_lines(&body[..body.len().min(MAX_HEX_BYTES)]));
+        let mut prepared = Self {
+            format: BodyFormat::Empty,
+            language: Language::Plain,
+            pretty: None,
+            raw: None,
             hex,
             hex_truncated,
+            json: None,
+            image: None,
+        };
+        if body.is_empty() {
+            return prepared;
         }
+        if let Some(format) = content_type.and_then(image_format) {
+            prepared.format = BodyFormat::Image;
+            prepared.image = Some(Arc::new(Image::from_bytes(format, body.to_vec())));
+            // An SVG is text too.
+            prepared.raw = std::str::from_utf8(body).ok().map(|text| Arc::new(display_lines(text)));
+            prepared.language = Language::Xml;
+            return prepared;
+        }
+        let Ok(text) = std::str::from_utf8(body) else {
+            prepared.format = BodyFormat::Binary;
+            return prepared;
+        };
+        prepared.raw = Some(Arc::new(display_lines(text)));
+        prepared.format = BodyFormat::Text;
+
+        let content_type = content_type.unwrap_or_default().to_ascii_lowercase();
+        let first = text.trim_start().as_bytes().first().copied();
+        let looks_json = content_type.contains("json") || matches!(first, Some(b'{' | b'['));
+        if looks_json {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+                if let Ok(pretty) = serde_json::to_string_pretty(&value) {
+                    prepared.pretty = Some(Arc::new(display_lines(&pretty)));
+                }
+                prepared.json = Some(Arc::new(value));
+                prepared.format = BodyFormat::Json;
+                prepared.language = Language::Json;
+                return prepared;
+            }
+        }
+        let looks_markup = content_type.contains("xml") || content_type.contains("html") || first == Some(b'<');
+        if looks_markup {
+            prepared.format = BodyFormat::Markup;
+            prepared.language = Language::Xml;
+            // HTML is often not well-formed XML; indenting it anyway is still useful.
+            if let Ok(pretty) = code::format_xml(text) {
+                prepared.pretty = Some(Arc::new(display_lines(&pretty)));
+            }
+        }
+        prepared
     }
+}
+
+/// Lines for showing a filter result: a JSON value pretty-printed.
+pub fn json_lines(value: &serde_json::Value) -> Lines {
+    Arc::new(display_lines(&serde_json::to_string_pretty(value).unwrap_or_default()))
 }
 
 fn display_lines(text: &str) -> Vec<SharedString> {
@@ -201,6 +263,21 @@ mod tests {
         assert!(body.hex[0].ends_with("..A"));
 
         assert_eq!(PreparedBody::new(b"", None).format, BodyFormat::Empty);
+    }
+
+    #[test]
+    fn prepares_markup_and_images() {
+        let body = PreparedBody::new(b"<a><b>1</b></a>", Some("application/xml"));
+        assert_eq!(body.format, BodyFormat::Markup);
+        assert_eq!(body.pretty.unwrap().len(), 3);
+        let body = PreparedBody::new(b"<p>loose html", Some("text/html"));
+        assert_eq!(body.format, BodyFormat::Markup);
+        assert!(body.pretty.is_some());
+        let body = PreparedBody::new(&[0x89, b'P', b'N', b'G'], Some("image/png"));
+        assert_eq!(body.format, BodyFormat::Image);
+        assert!(body.image.is_some());
+        let body = PreparedBody::new(br#"{"a":[1,2]}"#, None);
+        assert_eq!(body.json.as_deref(), Some(&serde_json::json!({ "a": [1, 2] })));
     }
 
     #[test]

@@ -3,16 +3,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    div, prelude::*, px, uniform_list, AnyElement, Context, FontWeight, ListHorizontalSizingBehavior, SharedString,
-    Task, Window,
+    combine_highlights, div, img, prelude::*, px, uniform_list, AnyElement, App, Context, Entity, FontWeight,
+    HighlightStyle, ListHorizontalSizingBehavior, ObjectFit, ScrollStrategy, SharedString, StyledImage, StyledText,
+    Subscription, Task, UniformListScrollHandle, Window,
 };
 
 use paralysis_history::{History, Summary};
 use paralysis_http::Timing;
 use paralysis_script::TestResult;
 
+use crate::code::{self, Language};
+use crate::components::text_input::{self, TextInput, TextInputEvent};
 use crate::components::{Segmented, TabBar};
-use crate::exchange::{self, BodyFormat, Exchange};
+use crate::diff_view::{self, Diff};
+use crate::exchange::{self, BodyFormat, Exchange, Lines};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,10 +33,14 @@ const TABS: [Tab; 6] = [Tab::Body, Tab::Headers, Tab::Cookies, Tab::Timeline, Ta
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BodyMode {
+    Preview,
     Pretty,
     Raw,
     Hex,
 }
+
+/// Search matches as (line, byte range in the line).
+type Matches = Arc<Vec<(usize, std::ops::Range<usize>)>>;
 
 pub enum ResponseState {
     Sending { started: Instant },
@@ -49,6 +57,13 @@ enum HistoryList {
     Loaded(Vec<Summary>),
     Failed(SharedString),
 }
+
+pub enum ResponseEvent {
+    /// Forget the saved cookies of the selected environment.
+    ClearCookies,
+}
+
+impl gpui::EventEmitter<ResponseEvent> for ResponseView {}
 
 /// Asserts, script tests, logs and script errors of one send. Kept for the session
 /// only; history does not store them.
@@ -81,6 +96,9 @@ struct Slot {
     /// When the shown result was sent; `None` for one that was not recorded.
     sent_at: Option<SystemTime>,
     history: HistoryList,
+    /// History entries picked to compare (at most two), and their diff once loaded.
+    compare: Vec<String>,
+    diff: Option<Result<Diff, SharedString>>,
 }
 
 /// Status line and the tabbed viewer for the response of the open request, and that
@@ -99,11 +117,39 @@ pub struct ResponseView {
     body_mode: BodyMode,
     /// Repaints the elapsed time while a request is in flight.
     ticker: Option<Task<()>>,
+    search: Entity<TextInput>,
+    /// The current match among the search matches.
+    search_index: usize,
+    /// A path such as `items[*].id` that narrows a JSON body.
+    filter: Entity<TextInput>,
+    body_scroll: UniformListScrollHandle,
+    /// The filter result for (body, path).
+    filtered: Option<(usize, String, Result<Lines, String>)>,
+    /// The search matches for (lines, query).
+    matches: Option<(usize, String, Matches)>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ResponseView {
-    pub fn new(_cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| TextInput::new(cx).placeholder("Search"));
+        let filter = cx.new(|cx| TextInput::new(cx).placeholder("Filter: items[*].id"));
+        let subscriptions = vec![
+            cx.subscribe(&search, |this, _, _: &TextInputEvent, cx| {
+                this.search_index = 0;
+                this.reveal_match(cx);
+                cx.notify();
+            }),
+            cx.subscribe(&filter, |_, _, _: &TextInputEvent, cx| cx.notify()),
+        ];
         Self {
+            search,
+            search_index: 0,
+            filter,
+            body_scroll: UniformListScrollHandle::new(),
+            filtered: None,
+            matches: None,
+            _subscriptions: subscriptions,
             store: None,
             generation: 0,
             slots: HashMap::new(),
@@ -155,7 +201,7 @@ impl ResponseView {
         if let (Some(summary), Some(slot)) = (recorded, self.slots.get_mut(&id)) {
             if let HistoryList::Loaded(list) = &mut slot.history {
                 list.insert(0, summary);
-                list.truncate(paralysis_history::LIMIT);
+                list.truncate(self.store.as_ref().map_or(paralysis_history::LIMIT, History::keep));
             }
         }
         self.put(id.clone(), state, entry, Some(sent_at), cx);
@@ -175,8 +221,9 @@ impl ResponseView {
         if let ResponseState::Received(exchange) = &state {
             // A fresh response opens on the most useful view of its body.
             self.body_mode = match exchange.body.format {
-                BodyFormat::Json => BodyMode::Pretty,
-                BodyFormat::Text | BodyFormat::Empty => BodyMode::Raw,
+                BodyFormat::Json | BodyFormat::Markup if exchange.body.pretty.is_some() => BodyMode::Pretty,
+                BodyFormat::Image => BodyMode::Preview,
+                BodyFormat::Json | BodyFormat::Markup | BodyFormat::Text | BodyFormat::Empty => BodyMode::Raw,
                 BodyFormat::Binary => BodyMode::Hex,
             };
         }
@@ -269,6 +316,71 @@ impl ResponseView {
         .detach();
     }
 
+    /// Mark or unmark a history entry for comparing; with two marked, load the diff.
+    fn toggle_compare(&mut self, entry: String, cx: &mut Context<Self>) {
+        let (Some(store), Some(id)) = (self.store.clone(), self.current.clone()) else { return };
+        let slot = self.slots.entry(id.clone()).or_default();
+        if let Some(ix) = slot.compare.iter().position(|e| *e == entry) {
+            slot.compare.remove(ix);
+            slot.diff = None;
+            cx.notify();
+            return;
+        }
+        if slot.compare.len() == 2 {
+            slot.compare.clear();
+            slot.diff = None;
+        }
+        slot.compare.push(entry);
+        cx.notify();
+        if slot.compare.len() < 2 {
+            return;
+        }
+        // Older first, so the diff reads old → new.
+        let mut pair = slot.compare.clone();
+        pair.sort();
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let request_id = id.to_string();
+            let (old_id, new_id) = (pair[0].clone(), pair[1].clone());
+            let diff = cx
+                .background_spawn(async move {
+                    let old = store.load(&request_id, &old_id)?;
+                    let new = store.load(&request_id, &new_id)?;
+                    let label = |entry: &paralysis_history::Entry| format_ago(entry.sent_at);
+                    Ok::<_, std::io::Error>(Diff::new(
+                        "",
+                        &label(&old),
+                        &entry_text(&old),
+                        &label(&new),
+                        &entry_text(&new),
+                    ))
+                })
+                .await
+                .map_err(|err| SharedString::from(format!("Could not read the sends: {err}")));
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                if let Some(slot) = this.slots.get_mut(&id) {
+                    if slot.compare.len() == 2 {
+                        slot.diff = Some(diff);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn close_compare(&mut self, cx: &mut Context<Self>) {
+        if let Some(slot) = self.current.as_ref().and_then(|id| self.slots.get_mut(id)) {
+            slot.compare.clear();
+            slot.diff = None;
+            cx.notify();
+        }
+    }
+
     fn clear_history(&mut self, cx: &mut Context<Self>) {
         let (Some(store), Some(id)) = (self.store.clone(), self.current.clone()) else { return };
         let generation = self.generation;
@@ -309,14 +421,91 @@ impl ResponseView {
         }));
     }
 
-    fn render_body(&self, exchange: &Arc<Exchange>, cx: &mut Context<Self>) -> AnyElement {
+    /// The lines the body view shows: the mode's, or the filter's result.
+    fn body_lines(&mut self, exchange: &Exchange, mode: BodyMode, cx: &App) -> Result<Lines, String> {
+        let body = &exchange.body;
+        let base = match mode {
+            BodyMode::Pretty => body.pretty.clone(),
+            BodyMode::Raw => body.raw.clone(),
+            BodyMode::Hex => Some(body.hex.clone()),
+            BodyMode::Preview => None,
+        }
+        .unwrap_or_default();
+        let path = self.filter.read(cx).text().trim().to_string();
+        let Some(json) = body.json.as_ref().filter(|_| !path.is_empty() && mode != BodyMode::Hex) else {
+            return Ok(base);
+        };
+        let key = Arc::as_ptr(json) as usize;
+        if let Some((cached_key, cached_path, result)) = &self.filtered {
+            if *cached_key == key && *cached_path == path {
+                return result.clone();
+            }
+        }
+        let result = match paralysis_vars::path::query(json, &path) {
+            Ok(Some(value)) => Ok(exchange::json_lines(&value)),
+            Ok(None) => Err(format!("Nothing at `{path}`")),
+            Err(err) => Err(err),
+        };
+        self.filtered = Some((key, path, result.clone()));
+        result
+    }
+
+    /// Lines of `lines` that contain the search text, case-insensitively.
+    fn search_matches(&mut self, lines: &Lines, cx: &App) -> Matches {
+        let query = self.search.read(cx).text().to_lowercase();
+        let key = Arc::as_ptr(lines) as usize;
+        if let Some((cached_key, cached_query, matches)) = &self.matches {
+            if *cached_key == key && *cached_query == query {
+                return matches.clone();
+            }
+        }
+        let mut matches = Vec::new();
+        if !query.is_empty() {
+            for (ix, line) in lines.iter().enumerate() {
+                // Lowercasing can change byte lengths outside ASCII; match on ASCII-
+                // lowercased text so ranges stay valid for the original line.
+                let lower = line.to_ascii_lowercase();
+                let needle = query.to_ascii_lowercase();
+                let mut from = 0;
+                while let Some(at) = lower[from..].find(&needle) {
+                    let start = from + at;
+                    matches.push((ix, start..start + needle.len()));
+                    from = start + needle.len().max(1);
+                }
+            }
+        }
+        let matches = Arc::new(matches);
+        self.matches = Some((key, query, matches.clone()));
+        matches
+    }
+
+    fn step_match(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some((_, _, matches)) = &self.matches {
+            if !matches.is_empty() {
+                self.search_index = (self.search_index as isize + delta).rem_euclid(matches.len() as isize) as usize;
+                self.reveal_match(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn reveal_match(&mut self, _cx: &mut Context<Self>) {
+        if let Some((_, _, matches)) = &self.matches {
+            if let Some((line, _)) = matches.get(self.search_index) {
+                self.body_scroll.scroll_to_item(*line, ScrollStrategy::Center);
+            }
+        }
+    }
+
+    fn render_body(&mut self, exchange: &Arc<Exchange>, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let body = &exchange.body;
         if body.format == BodyFormat::Empty {
-            return muted(&theme, "The response has no body.").into_any_element();
+            return div().p_3().child(muted(&theme, "The response has no body.")).into_any_element();
         }
 
         let modes: Vec<(BodyMode, &str)> = [
+            body.image.is_some().then_some((BodyMode::Preview, "Preview")),
             body.pretty.is_some().then_some((BodyMode::Pretty, "Pretty")),
             body.raw.is_some().then_some((BodyMode::Raw, "Raw")),
             Some((BodyMode::Hex, "Hex")),
@@ -326,36 +515,94 @@ impl ResponseView {
         .collect();
         let mode = if modes.iter().any(|(m, _)| *m == self.body_mode) { self.body_mode } else { modes[0].0 };
 
-        let lines = match mode {
-            BodyMode::Pretty => body.pretty.clone(),
-            BodyMode::Raw => body.raw.clone(),
-            BodyMode::Hex => Some(body.hex.clone()),
-        }
-        .unwrap_or_default();
-        let lines: Arc<Vec<SharedString>> = Arc::new(lines);
-
         let view = cx.entity().downgrade();
         let mode_ids: Vec<BodyMode> = modes.iter().map(|(m, _)| *m).collect();
+        let segmented = Segmented::new("body-mode", modes.iter().map(|(_, label)| *label))
+            .selected(mode_ids.iter().position(|m| *m == mode).unwrap_or(0))
+            .on_select(move |ix, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.body_mode = mode_ids[ix];
+                    cx.notify();
+                })
+                .ok();
+            });
+
+        if mode == BodyMode::Preview {
+            let image = body.image.clone().expect("Preview is offered only for images");
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(div().flex().items_center().justify_between().px_3().py_1p5().child(segmented).child(
+                    div().text_xs().text_color(theme.text_muted).child(format!("{} bytes", exchange.response.body.len())),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .p_3()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(img(image).max_w_full().max_h_full().object_fit(ObjectFit::Contain)),
+                )
+                .into_any_element();
+        }
+
+        let lines = self.body_lines(exchange, mode, cx);
+        let (lines, filter_error) = match lines {
+            Ok(lines) => (lines, None),
+            Err(err) => (Arc::new(Vec::new()), Some(err)),
+        };
+        let matches = self.search_matches(&lines, cx);
+        let current = matches.get(self.search_index.min(matches.len().saturating_sub(1))).cloned();
+        let searching = !self.search.read(cx).text().is_empty();
+
+        let step = |delta: isize, label: &'static str, id: &'static str| {
+            div()
+                .id(id)
+                .px_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(theme.text_muted)
+                .hover(|style| style.text_color(theme.text))
+                .on_click(cx.listener(move |this, _, _, cx| this.step_match(delta, cx)))
+                .child(label)
+        };
         let toolbar = div()
             .flex()
             .items_center()
-            .justify_between()
+            .gap_2()
             .px_3()
             .py_1p5()
-            .child(
-                Segmented::new("body-mode", modes.iter().map(|(_, label)| *label))
-                    .selected(mode_ids.iter().position(|m| *m == mode).unwrap_or(0))
-                    .on_select(move |ix, _, cx| {
-                        view.update(cx, |this, cx| {
-                            this.body_mode = mode_ids[ix];
-                            cx.notify();
-                        })
-                        .ok();
-                    }),
-            )
+            .child(segmented)
             .child(
                 div()
-                    .flex()
+                    .w(px(150.))
+                    .flex_none()
+                    .text_xs()
+                    .on_action(cx.listener(|this, _: &text_input::Newline, _, cx| this.step_match(1, cx)))
+                    .on_action(cx.listener(|this, _: &text_input::Down, _, cx| this.step_match(1, cx)))
+                    .on_action(cx.listener(|this, _: &text_input::Up, _, cx| this.step_match(-1, cx)))
+                    .child(self.search.clone()),
+            )
+            .when(searching, |this| {
+                let position = if matches.is_empty() {
+                    "0/0".to_string()
+                } else {
+                    format!("{}/{}", self.search_index.min(matches.len() - 1) + 1, matches.len())
+                };
+                this.child(div().text_xs().text_color(theme.text_muted).child(position))
+                    .child(step(-1, "↑", "search-prev"))
+                    .child(step(1, "↓", "search-next"))
+            })
+            .when(body.json.is_some() && mode != BodyMode::Hex, |this| {
+                this.child(div().flex_1().min_w(px(120.)).text_xs().font_family(theme.font_mono.clone()).child(self.filter.clone()))
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_none()
                     .text_xs()
                     .text_color(theme.text_muted)
                     .child(match (mode, body.hex_truncated) {
@@ -363,19 +610,32 @@ impl ResponseView {
                         _ => format!("{} lines", lines.len()),
                     })
                     .when(exchange.body_truncated, |this| {
-                        let limit = paralysis_history::MAX_BODY >> 20;
-                        this.child(format!(" · history kept the first {limit} MB"))
+                        let limit = self.store.as_ref().map_or(paralysis_history::MAX_BODY, History::max_body);
+                        this.child(format!(" · history kept the first {}", format_size(limit as u64)))
                     }),
             );
 
         let gutter = px(8. * (lines.len().max(1).ilog10() as f32 + 2.));
         let line_theme = theme.clone();
         let show_numbers = mode != BodyMode::Hex;
+        let language = if mode == BodyMode::Hex { Language::Plain } else { body.language };
         let list_lines = lines.clone();
+        let list_matches = matches.clone();
         let longest = lines.iter().enumerate().max_by_key(|(_, l)| l.len()).map_or(0, |(ix, _)| ix);
         let list = uniform_list("body-lines", lines.len(), move |range, _, _| {
             range
                 .map(|ix| {
+                    let line = list_lines[ix].clone();
+                    let syntax = code::spans(language, &line, None)
+                        .into_iter()
+                        .map(|(range, token)| (range, HighlightStyle::color(token.color(&line_theme))));
+                    let first = list_matches.partition_point(|(l, _)| *l < ix);
+                    let found = list_matches[first..].iter().take_while(|(l, _)| *l == ix).map(|(l, range)| {
+                        let is_current = current.as_ref().is_some_and(|(cl, cr)| cl == l && cr == range);
+                        let bg = if is_current { line_theme.warning.opacity(0.55) } else { line_theme.warning.opacity(0.25) };
+                        (range.clone(), HighlightStyle { background_color: Some(bg), ..Default::default() })
+                    });
+                    let highlights: Vec<_> = combine_highlights(syntax, found).collect();
                     div()
                         .flex()
                         .whitespace_nowrap()
@@ -390,10 +650,11 @@ impl ResponseView {
                                     .child((ix + 1).to_string()),
                             )
                         })
-                        .child(div().flex_none().child(list_lines[ix].clone()))
+                        .child(div().flex_none().child(StyledText::new(line).with_highlights(highlights)))
                 })
                 .collect()
         })
+        .track_scroll(self.body_scroll.clone())
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .with_width_from_item(Some(longest))
         .flex_1()
@@ -403,7 +664,14 @@ impl ResponseView {
         .text_xs()
         .text_color(theme.text);
 
-        div().flex().flex_col().size_full().child(toolbar).child(list).into_any_element()
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(toolbar)
+            .when_some(filter_error, |this, err| this.child(div().px_3().py_1().text_xs().text_color(theme.text_muted).child(err)))
+            .child(list)
+            .into_any_element()
     }
 
     fn render_headers(&self, exchange: &Exchange, cx: &mut Context<Self>) -> AnyElement {
@@ -414,9 +682,27 @@ impl ResponseView {
 
     fn render_cookies(&self, exchange: &Exchange, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
-        if exchange.cookies.is_empty() {
-            return div().p_3().child(muted(&theme, "The response set no cookies.")).into_any_element();
-        }
+        let sent = exchange.request.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone());
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .pb_2()
+            .text_xs()
+            .text_color(theme.text_muted)
+            .child("Cookies set by responses are saved per environment in local/cookies.yaml and sent back on matching requests.")
+            .child(
+                div()
+                    .id("clear-cookies")
+                    .flex_none()
+                    .px_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.surface_hover).text_color(theme.text))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ResponseEvent::ClearCookies)))
+                    .child("Clear saved cookies"),
+            );
         let cookies = exchange.cookies.iter().map(|cookie| {
             div()
                 .flex()
@@ -436,7 +722,19 @@ impl ResponseView {
                     this.child(div().text_xs().text_color(theme.text_muted).child(cookie.attributes.join(" · ")))
                 })
         });
-        scroll_area("cookies", div().font_family(theme.font_mono.clone()).children(cookies)).into_any_element()
+        let content = div()
+            .child(header)
+            .when_some(sent, |this, sent| {
+                this.child(div().pb_2().text_xs().text_color(theme.text_muted).child("Sent with the request"))
+                    .child(div().pb_3().font_family(theme.font_mono.clone()).text_xs().child(sent))
+            })
+            .child(div().pb_1().text_xs().text_color(theme.text_muted).child(if exchange.cookies.is_empty() {
+                "The response set no cookies."
+            } else {
+                "Set by the response"
+            }))
+            .child(div().font_family(theme.font_mono.clone()).children(cookies));
+        scroll_area("cookies", content).into_any_element()
     }
 
     fn render_timeline(&self, exchange: &Exchange, cx: &mut Context<Self>) -> AnyElement {
@@ -647,10 +945,10 @@ impl ResponseView {
             .text_xs()
             .text_color(theme.text_muted)
             .child(format!(
-                "{} {} · newest {} kept",
+                "{} {} · newest {} kept · ⇄ marks two to compare",
                 list.len(),
                 if list.len() == 1 { "send" } else { "sends" },
-                paralysis_history::LIMIT
+                self.store.as_ref().map_or(paralysis_history::LIMIT, History::keep)
             ))
             .child(
                 div()
@@ -676,6 +974,8 @@ impl ResponseView {
                 .join(" · ");
             let entry = summary.id.clone();
             let request_id = id.clone();
+            let marked = slot.is_some_and(|slot| slot.compare.contains(&summary.id));
+            let toggle = summary.id.clone();
             div()
                 .id(("history-entry", ix))
                 .flex()
@@ -715,6 +1015,20 @@ impl ResponseView {
                                 .text_right()
                                 .text_color(theme.text_muted)
                                 .child(format_ago(summary.sent_at)),
+                        )
+                        .child(
+                            div()
+                                .id(("compare", ix))
+                                .flex_none()
+                                .px_1()
+                                .rounded_sm()
+                                .text_color(if marked { theme.accent_hover } else { theme.text_placeholder })
+                                .hover(|style| style.text_color(theme.text))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_compare(toggle.clone(), cx)
+                                }))
+                                .child("⇄"),
                         ),
                 )
                 .when(!detail.is_empty(), |this| {
@@ -722,11 +1036,43 @@ impl ResponseView {
                 })
         });
 
+        let diff = slot.and_then(|slot| slot.diff.clone());
+        let compare_pending = slot.is_some_and(|slot| slot.compare.len() == 1);
         div()
             .flex()
             .flex_col()
             .size_full()
             .child(header)
+            .when(compare_pending, |this| {
+                this.child(div().px_3().pb_1p5().text_xs().text_color(theme.text_muted).child("Mark one more send to compare."))
+            })
+            .when_some(diff, |this, diff| {
+                let body = match diff {
+                    Ok(diff) => diff_view::render(&theme, &diff).into_any_element(),
+                    Err(err) => div().text_color(theme.error).child(err).into_any_element(),
+                };
+                this.child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .px_3()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .child(div().text_color(theme.text).child("Comparing two sends"))
+                        .child(
+                            div()
+                                .id("close-compare")
+                                .text_color(theme.text_muted)
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(theme.text))
+                                .on_click(cx.listener(|this, _, _, cx| this.close_compare(cx)))
+                                .child("Close"),
+                        ),
+                )
+                .child(div().id("history-diff").flex_1().min_h_0().overflow_y_scroll().px_3().pb_2().child(body))
+            })
             .child(
                 div()
                     .id("history")
@@ -811,6 +1157,48 @@ impl ResponseView {
             })
             .into_any_element()
     }
+}
+
+/// A send as text for comparing: the request line and headers, the request body, then
+/// the status, headers and body of the response. JSON bodies are pretty-printed so
+/// the diff is per field.
+fn entry_text(entry: &paralysis_history::Entry) -> String {
+    fn body_text(bytes: &[u8]) -> String {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .and_then(|value| serde_json::to_string_pretty(&value).ok())
+                .unwrap_or_else(|| text.to_string()),
+            Err(_) => format!("({} bytes of binary data)", bytes.len()),
+        }
+    }
+    let request = &entry.request;
+    let mut out = format!("{} {}\n", request.method, request.url);
+    for (name, value) in &request.query {
+        out.push_str(&format!("  ?{name}={value}\n"));
+    }
+    for (name, value) in &request.headers {
+        out.push_str(&format!("{name}: {value}\n"));
+    }
+    if let paralysis_http::Body::Bytes { data, .. } = &request.body {
+        out.push('\n');
+        out.push_str(&body_text(data));
+        out.push('\n');
+    }
+    out.push_str("\n────────\n\n");
+    match &entry.outcome {
+        paralysis_history::Outcome::Response { response, .. } => {
+            out.push_str(&format!("{} {}\n", response.status, response.reason.unwrap_or_default()));
+            for (name, value) in &response.headers {
+                out.push_str(&format!("{name}: {value}\n"));
+            }
+            out.push('\n');
+            out.push_str(&body_text(&response.body));
+        }
+        paralysis_history::Outcome::Failed { message, .. } => out.push_str(&format!("Failed: {message}")),
+    }
+    out.push('\n');
+    out
 }
 
 fn muted(theme: &Theme, text: &str) -> gpui::Div {

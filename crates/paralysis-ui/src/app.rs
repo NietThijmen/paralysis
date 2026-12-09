@@ -6,19 +6,20 @@ use gpui::{
     div, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, SharedString, Subscription, Task,
     TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
-use paralysis_history::{Entry, History, Outcome};
+use paralysis_history::{Entry, Outcome};
 use paralysis_resolve::{Context as Resolve, PendingAuth, StoredResponses};
-use paralysis_workspace::State;
+use paralysis_workspace::{CookieJar, State};
 use tokio::task::AbortHandle;
 
 mod files;
+mod transfer;
 
 use crate::actions::{CancelRequest, SaveRequest, SendRequest, SwitchEnvironment, WORKSPACE_CONTEXT};
 use crate::diff_view::Diff;
 use crate::exchange;
 use crate::request_editor::{EditorEvent, RequestEditor};
 use crate::model::{EditorInfo, ResolvedVar};
-use crate::response_view::{Checks, ResponseState, ResponseView};
+use crate::response_view::{Checks, ResponseEvent, ResponseState, ResponseView};
 use crate::runtime::Network;
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::theme::Theme;
@@ -41,6 +42,8 @@ pub struct Workspace {
     project: Option<paralysis_workspace::Workspace>,
     /// `local/state.yaml`: runtime values, cached tokens, the selected environment.
     state: State,
+    /// `local/cookies.yaml`.
+    cookies: CookieJar,
     /// Why loading or creating the workspace failed, shown on the empty screen.
     load_error: Option<SharedString>,
     sidebar: Entity<Sidebar>,
@@ -85,6 +88,9 @@ impl Workspace {
                     this.save_state();
                 }
             }),
+            cx.subscribe(&response, |this, _, event: &ResponseEvent, cx| match event {
+                ResponseEvent::ClearCookies => this.clear_cookies(cx),
+            }),
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                 EditorEvent::Edited { id, dirty } => {
                     this.sidebar.update(cx, |sidebar, cx| sidebar.set_edited(id.clone(), *dirty, cx));
@@ -93,7 +99,7 @@ impl Workspace {
                         this.schedule_autosave(cx);
                     }
                 }
-                EditorEvent::PastedCurl(_) => {}
+                EditorEvent::PastedCurl(command) => this.paste_curl(command, cx),
                 EditorEvent::SetSecret { name, value } => this.set_secret(name, value.clone(), cx),
                 EditorEvent::ShowDiff => this.show_diff(window, cx),
             }),
@@ -107,6 +113,7 @@ impl Workspace {
             start_dir,
             project: None,
             state: State::default(),
+            cookies: CookieJar::default(),
             load_error: None,
             sidebar,
             editor,
@@ -148,6 +155,10 @@ impl Workspace {
                 eprintln!("paralysis: {problem}");
             }
             self.state = state;
+            self.cookies = CookieJar::load(&project.dir).unwrap_or_else(|err| {
+                eprintln!("paralysis: {err}");
+                CookieJar::default()
+            });
         }
         let state = &self.state;
         let (tree, environments, environment, problems) = match project.as_mut() {
@@ -170,7 +181,7 @@ impl Workspace {
         };
         window.set_window_title(&title);
 
-        let history = project.as_ref().map(|project| History::new(&project.dir));
+        let history = project.as_ref().map(paralysis_resolve::history);
         self.response.update(cx, |response, cx| response.set_history(history, cx));
         self.project = project;
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_workspace(tree, environments, environment, problems, cx));
@@ -271,11 +282,12 @@ impl Workspace {
         let id: SharedString = item.id.clone().into();
         let Some(project) = self.project.as_ref() else { return };
         let environment = self.environment(cx);
-        let history = History::new(&project.dir);
+        let history = paralysis_resolve::history(project);
         let ctx = Resolve {
             environment: environment.as_deref(),
             runtime: self.state.runtime(environment.as_deref()),
             responses: Some(Arc::new(StoredResponses(history.clone()))),
+            cookies: Some(self.cookies.cookies(environment.as_deref())),
             ..Resolve::new(project, &item)
         };
         let prepared = match paralysis_resolve::prepare(&ctx) {
@@ -311,6 +323,7 @@ impl Workspace {
                 script_error: executed.script_error.clone(),
             };
             let vars = executed.report.vars.clone();
+            let set_cookies = executed.result.as_ref().map(paralysis_resolve::set_cookies).unwrap_or_default();
             let outcome = match executed.result {
                 Ok(response) => Outcome::Response { response, body_truncated: false },
                 Err(message) => Outcome::Failed { message, elapsed: started.elapsed() },
@@ -323,7 +336,7 @@ impl Workspace {
                     None
                 }
             };
-            (exchange::prepare(entry), recorded, executed.new_token, checks, vars)
+            (exchange::prepare(entry), recorded, executed.new_token, checks, vars, set_cookies)
         });
         let abort = handle.abort_handle();
 
@@ -340,7 +353,11 @@ impl Workspace {
                 }
                 this.in_flight = None;
                 match result {
-                    Ok((state, recorded, new_token, checks, vars)) => {
+                    Ok((state, recorded, new_token, checks, vars, set_cookies)) => {
+                        if !set_cookies.is_empty() {
+                            paralysis_resolve::store_cookies(this.cookies.cookies_mut(runtime_env.as_deref()), &set_cookies);
+                            this.save_cookies();
+                        }
                         let mut changed = false;
                         if let Some((key, token)) = new_token {
                             this.state.tokens.insert(key, token);
@@ -375,6 +392,25 @@ impl Workspace {
         });
 
         self.in_flight = Some(InFlight { generation, request_id: id, abort, _task: task });
+    }
+
+    fn save_cookies(&self) {
+        if let Some(project) = &self.project {
+            if let Err(err) = self.cookies.save(&project.dir) {
+                eprintln!("paralysis: {err}");
+            }
+        }
+    }
+
+    fn clear_cookies(&mut self, cx: &mut Context<Self>) {
+        let environment = self.environment(cx);
+        self.cookies.clear(environment.as_deref());
+        self.save_cookies();
+        let message = match environment {
+            Some(env) => format!("Cleared the saved cookies of {env}."),
+            None => "Cleared the saved cookies.".to_string(),
+        };
+        self.notify(&message, cx);
     }
 
     fn save_state(&self) {
@@ -486,6 +522,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_autosave))
             .on_action(cx.listener(Self::focus_filter))
             .on_action(cx.listener(Self::close_overlay))
+            .on_action(cx.listener(Self::copy_as_curl))
+            .on_action(cx.listener(Self::copy_as_curl_raw))
             .relative()
             .flex()
             .child(
