@@ -1,0 +1,27 @@
+[workspace]
+members = [".", "crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+reqwest = { version = "0.13.5", features = ["json"] }
+tokio = { version = "1.54.1", features = ["full"] }
+base64 = "0.22.1"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+unicode-segmentation = "1.14.0"
+paralysis-http = { path = "crates/paralysis-http" }
+paralysis-ui = { path = "crates/paralysis-ui" }
+
+[package]
+name = "paralysis"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+paralysis-ui.workspace = true
+reqwest.workspace = true
+tokio.workspace = true

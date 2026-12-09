@@ -1,0 +1,9 @@
+[package]
+name = "paralysis-http"
+version.workspace = true
+edition.workspace = true
+description = "Sends resolved requests for Paralysis and records what happened"
+
+[dependencies]
+reqwest.workspace = true
+tokio.workspace = true
