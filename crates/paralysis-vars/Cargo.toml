@@ -1,0 +1,14 @@
+[package]
+name = "paralysis-vars"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fastrand.workspace = true
+indexmap.workspace = true
+paralysis-workspace.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

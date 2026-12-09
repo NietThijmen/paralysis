@@ -22,11 +22,14 @@ rustls = { version = "0.23.4", default-features = false, features = ["std", "tls
 rustls-platform-verifier = "0.7"
 tower-layer = "0.3"
 tower-service = "0.3"
+uuid = { version = "1.29", features = ["v4"] }
+fastrand = "2.5"
 paralysis-history = { path = "crates/paralysis-history" }
 paralysis-cli = { path = "crates/paralysis-cli" }
 paralysis-http = { path = "crates/paralysis-http" }
 paralysis-resolve = { path = "crates/paralysis-resolve" }
 paralysis-ui = { path = "crates/paralysis-ui" }
+paralysis-vars = { path = "crates/paralysis-vars" }
 paralysis-workspace = { path = "crates/paralysis-workspace" }
 
 [package]

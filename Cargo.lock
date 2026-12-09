@@ -3929,6 +3929,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "paralysis-vars"
+version = "0.1.0"
+dependencies = [
+ "fastrand 2.5.0",
+ "indexmap",
+ "paralysis-workspace",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "paralysis-workspace"
 version = "0.1.0"
 dependencies = [
