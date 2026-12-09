@@ -4022,6 +4022,8 @@ dependencies = [
  "paralysis-history",
  "paralysis-http",
  "paralysis-resolve",
+ "paralysis-script",
+ "paralysis-vars",
  "paralysis-workspace",
  "serde_json",
  "tokio",

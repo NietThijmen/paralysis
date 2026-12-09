@@ -3,15 +3,17 @@
 //! GPUI ships no text input, so this is a small one built on the platform input
 //! handler (which gives IME, dead keys and the character palette for free). It is
 //! based on GPUI's `input` example, extended with multiple lines, horizontal
-//! scrolling, word movement and undo. It is not a code editor: no soft wrap, no
-//! syntax highlighting, and every edit copies the string, which is fine for URLs,
-//! header values and request bodies of ordinary size.
+//! scrolling, word movement and undo. It is not a code editor: no soft wrap, and
+//! every edit copies the string, which is fine for URLs, header values and request
+//! bodies of ordinary size. It colors JSON, XML and GraphQL tokens and `{{ variables }}`,
+//! and shows a variable's value and source when the mouse rests on it.
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem,
+    actions, anchored, deferred, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem,
     ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
@@ -19,7 +21,19 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::code::{self, Language, Spans};
 use crate::theme::Theme;
+
+/// What hovering a `{{ variable }}` shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VarHint {
+    pub value: SharedString,
+    pub source: SharedString,
+    pub error: bool,
+}
+
+/// Looks up a variable expression for coloring and hover hints.
+pub type VarLookup = Rc<dyn Fn(&str) -> Option<VarHint>>;
 
 actions!(
     text_input,
@@ -144,6 +158,12 @@ pub struct TextInput {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     last_typed: Option<Instant>,
+    language: Language,
+    variables: Option<VarLookup>,
+    /// Spans for `content` as of the last paint.
+    spans: Option<(String, Rc<Spans>)>,
+    /// The variable under the mouse: its byte range and hint.
+    hovered_var: Option<(Range<usize>, VarHint)>,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -172,7 +192,48 @@ impl TextInput {
             undo: Vec::new(),
             redo: Vec::new(),
             last_typed: None,
+            language: Language::Plain,
+            variables: None,
+            spans: None,
+            hovered_var: None,
         }
+    }
+
+    /// Color the text as `language`.
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        if self.language != language {
+            self.language = language;
+            self.spans = None;
+            cx.notify();
+        }
+    }
+
+    /// Resolve `{{ variables }}` for coloring (unknown ones turn red) and hover hints.
+    pub fn set_variables(&mut self, lookup: Option<VarLookup>, cx: &mut Context<Self>) {
+        self.variables = lookup;
+        self.spans = None;
+        self.hovered_var = None;
+        cx.notify();
+    }
+
+    fn current_spans(&mut self) -> Rc<Spans> {
+        if let Some((text, spans)) = &self.spans {
+            if *text == self.content {
+                return spans.clone();
+            }
+        }
+        let lookup = self.variables.clone();
+        let is_known = lookup.as_ref().map(|lookup| {
+            let lookup = lookup.clone();
+            move |expr: &str| lookup(expr).is_some_and(|hint| !hint.error)
+        });
+        let spans = Rc::new(code::spans(
+            self.language,
+            &self.content,
+            is_known.as_ref().map(|f| f as &dyn Fn(&str) -> bool),
+        ));
+        self.spans = Some((self.content.clone(), spans.clone()));
+        spans
     }
 
     pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
@@ -655,7 +716,34 @@ impl TextInput {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
             self.select_to(self.offset_for_position(event.position), cx);
+            return;
         }
+        let hovered = self.variable_at(event.position);
+        if hovered != self.hovered_var {
+            self.hovered_var = hovered;
+            cx.notify();
+        }
+    }
+
+    /// The variable under `position`, with what the lookup says about it.
+    fn variable_at(&self, position: Point<Pixels>) -> Option<(Range<usize>, VarHint)> {
+        let lookup = self.variables.as_ref()?;
+        let layout = self.layout.as_ref()?;
+        if !layout.bounds.contains(&position) || self.content.is_empty() {
+            return None;
+        }
+        let offset = self.offset_for_position(position);
+        paralysis_vars::template::parse(&self.content).into_iter().find_map(|segment| match segment {
+            paralysis_vars::Segment::Var { expr, start, end } if (start..end).contains(&offset) => {
+                let hint = lookup(expr).unwrap_or(VarHint {
+                    value: "not defined".into(),
+                    source: "unknown variable".into(),
+                    error: true,
+                });
+                Some((start..end, hint))
+            }
+            _ => None,
+        })
     }
 
     // ---- UTF-16 conversion for the platform input handler ---------------------------------------
@@ -844,6 +932,8 @@ impl Element for InputElement {
         let line_height = window.line_height();
 
         let showing_placeholder = input.content.is_empty();
+        let spans = self.input.update(cx, |input, _| input.current_spans());
+        let input = self.input.read(cx);
         let (text, color) = if showing_placeholder {
             (input.placeholder.to_string(), theme.text_placeholder)
         } else {
@@ -864,26 +954,14 @@ impl Element for InputElement {
                 strikethrough: None,
             };
             // Underline the part of an IME composition that falls on this line.
-            let mut runs = Vec::new();
             let marked = input
                 .marked_range
                 .clone()
                 .filter(|_| !showing_placeholder)
                 .map(|marked| marked.start.max(range.start)..marked.end.min(range.end))
                 .filter(|marked| marked.start < marked.end);
-            match marked {
-                Some(marked) => {
-                    runs.push(TextRun { len: marked.start - range.start, ..run.clone() });
-                    runs.push(TextRun {
-                        len: marked.len(),
-                        underline: Some(UnderlineStyle { color: Some(color), thickness: px(1.), wavy: false }),
-                        ..run.clone()
-                    });
-                    runs.push(TextRun { len: range.end - marked.end, ..run });
-                    runs.retain(|run| run.len > 0);
-                }
-                None => runs.push(TextRun { len: line_text.len(), ..run }),
-            }
+            let line_spans: &[(Range<usize>, code::Token)] = if showing_placeholder { &[] } else { &spans };
+            let runs = line_runs(&range, line_spans, marked, &run, &theme);
             lines.push(window.text_system().shape_line(line_text.to_string().into(), font_size, &runs, None));
         }
 
@@ -993,13 +1071,66 @@ impl Element for InputElement {
     }
 }
 
+/// Text runs for the line at `range`: colored by `spans`, underlined where `marked`.
+fn line_runs(
+    range: &Range<usize>,
+    spans: &[(Range<usize>, code::Token)],
+    marked: Option<Range<usize>>,
+    base: &TextRun,
+    theme: &Theme,
+) -> Vec<TextRun> {
+    let first = spans.partition_point(|(span, _)| span.end <= range.start);
+    let spans = &spans[first..];
+    let mut cuts = vec![range.start, range.end];
+    for (span, _) in spans.iter().take_while(|(span, _)| span.start < range.end) {
+        cuts.push(span.start.clamp(range.start, range.end));
+        cuts.push(span.end.clamp(range.start, range.end));
+    }
+    if let Some(marked) = &marked {
+        cuts.push(marked.start);
+        cuts.push(marked.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut runs = Vec::with_capacity(cuts.len());
+    for pair in cuts.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+        let token = spans
+            .iter()
+            .take_while(|(span, _)| span.start <= start)
+            .find(|(span, _)| span.start <= start && start < span.end)
+            .map(|(_, token)| *token);
+        let color = token.map_or(base.color, |token| token.color(theme));
+        let underline = marked
+            .as_ref()
+            .filter(|marked| marked.start <= start && end <= marked.end)
+            .map(|_| UnderlineStyle { color: Some(color), thickness: px(1.), wavy: false });
+        runs.push(TextRun { len: end - start, color, underline, ..base.clone() });
+    }
+    if runs.is_empty() {
+        runs.push(TextRun { len: 0, ..base.clone() });
+    }
+    runs
+}
+
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let focused = self.focus_handle.is_focused(window);
         let borderless = self.borderless;
+        let hint = self.hovered_var.clone().and_then(|(range, hint)| {
+            let layout = self.layout.as_ref()?;
+            let line = self.line_of(range.start);
+            let x = layout.bounds.left() - self.scroll_x + self.x_for_offset(range.start);
+            let y = layout.bounds.top() + layout.line_height * (line as f32 + 1.) + px(4.);
+            Some((point(x, y), hint))
+        });
 
         div()
+            .id("text-input")
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
@@ -1041,6 +1172,11 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !hovered && this.hovered_var.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .w_full()
             .min_w_0()
             .overflow_hidden()
@@ -1060,5 +1196,31 @@ impl Render for TextInput {
                 })
             })
             .child(InputElement { input: cx.entity() })
+            .when_some(hint, |this, (position, hint)| {
+                this.child(deferred(
+                    anchored().position(position).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .px_2()
+                            .py_1()
+                            .max_w(px(480.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.surface)
+                            .shadow_md()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_family(theme.font_mono.clone())
+                                    .text_color(if hint.error { theme.error } else { theme.text })
+                                    .child(hint.value),
+                            )
+                            .child(div().text_color(theme.text_muted).child(hint.source)),
+                    ),
+                ))
+            })
     }
 }

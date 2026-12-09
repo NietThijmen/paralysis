@@ -6,6 +6,7 @@
 
 mod actions;
 mod app;
+mod code;
 pub mod components;
 mod exchange;
 mod model;

@@ -9,6 +9,7 @@ use gpui::{
 
 use paralysis_history::{History, Summary};
 use paralysis_http::Timing;
+use paralysis_script::TestResult;
 
 use crate::components::{Segmented, TabBar};
 use crate::exchange::{self, BodyFormat, Exchange};
@@ -49,10 +50,32 @@ enum HistoryList {
     Failed(SharedString),
 }
 
+/// Asserts, script tests, logs and script errors of one send. Kept for the session
+/// only; history does not store them.
+#[derive(Clone, Debug, Default)]
+pub struct Checks {
+    pub asserts: Vec<TestResult>,
+    pub tests: Vec<TestResult>,
+    pub logs: Vec<String>,
+    pub script_error: Option<String>,
+}
+
+impl Checks {
+    fn failed(&self) -> usize {
+        self.asserts.iter().chain(&self.tests).filter(|t| !t.passed).count() + usize::from(self.script_error.is_some())
+    }
+
+    fn total(&self) -> usize {
+        self.asserts.len() + self.tests.len()
+    }
+}
+
 /// Everything the view knows about one request.
 #[derive(Default)]
 struct Slot {
     state: Option<ResponseState>,
+    /// Checks of the shown result, when it was sent this session.
+    checks: Option<Checks>,
     /// The history entry `state` shows, when it is one.
     entry: Option<String>,
     /// When the shown result was sent; `None` for one that was not recorded.
@@ -121,16 +144,24 @@ impl ResponseView {
         state: ResponseState,
         sent_at: SystemTime,
         recorded: Option<Summary>,
+        checks: Checks,
         cx: &mut Context<Self>,
     ) {
         let entry = recorded.as_ref().map(|summary| summary.id.clone());
+        if checks.failed() > 0 {
+            // Failures matter more than the body.
+            self.active_tab = Tab::Asserts;
+        }
         if let (Some(summary), Some(slot)) = (recorded, self.slots.get_mut(&id)) {
             if let HistoryList::Loaded(list) = &mut slot.history {
                 list.insert(0, summary);
                 list.truncate(paralysis_history::LIMIT);
             }
         }
-        self.put(id, state, entry, Some(sent_at), cx);
+        self.put(id.clone(), state, entry, Some(sent_at), cx);
+        if let Some(slot) = self.slots.get_mut(&id) {
+            slot.checks = Some(checks);
+        }
     }
 
     fn put(
@@ -152,6 +183,7 @@ impl ResponseView {
         let sending = matches!(state, ResponseState::Sending { .. });
         let slot = self.slots.entry(id).or_default();
         slot.state = Some(state);
+        slot.checks = None;
         slot.entry = entry;
         slot.sent_at = sent_at;
         if sending {
@@ -711,6 +743,76 @@ impl ResponseView {
     }
 }
 
+impl ResponseView {
+    fn render_checks(&self, checks: Option<&Checks>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let Some(checks) = checks else {
+            return div()
+                .p_3()
+                .child(muted(
+                    &theme,
+                    "Send the request to run its asserts and scripts. Results are kept for this session only.",
+                ))
+                .into_any_element();
+        };
+        let result_row = |result: &TestResult| {
+            div()
+                .flex()
+                .gap_2()
+                .py_0p5()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(if result.passed { theme.status_success } else { theme.error })
+                        .child(if result.passed { "✓" } else { "✕" }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(div().font_family(theme.font_mono.clone()).child(result.name.clone()))
+                        .when_some(result.detail.clone(), |this, detail| {
+                            this.child(div().text_xs().text_color(theme.text_muted).child(detail))
+                        }),
+                )
+        };
+        let heading = |text: &str| div().pt_2().text_xs().text_color(theme.text_muted).child(text.to_string());
+        let nothing = checks.total() == 0 && checks.logs.is_empty() && checks.script_error.is_none();
+        div()
+            .id("checks")
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .text_sm()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when_some(checks.script_error.clone(), |this, error| {
+                this.child(div().text_color(theme.error).child("Post-response script failed"))
+                    .child(div().font_family(theme.font_mono.clone()).text_xs().child(error))
+            })
+            .when(!checks.asserts.is_empty(), |this| {
+                this.child(heading("Asserts")).children(checks.asserts.iter().map(result_row))
+            })
+            .when(!checks.tests.is_empty(), |this| {
+                this.child(heading("Script tests")).children(checks.tests.iter().map(result_row))
+            })
+            .when(!checks.logs.is_empty(), |this| {
+                this.child(heading("Script log")).child(
+                    div()
+                        .font_family(theme.font_mono.clone())
+                        .text_xs()
+                        .children(checks.logs.iter().map(|line| div().child(line.clone()))),
+                )
+            })
+            .when(nothing, |this| {
+                this.child(muted(&theme, "This request has no asserts or scripts. Add them in the Assert and Scripts tabs."))
+            })
+            .into_any_element()
+    }
+}
+
 fn muted(theme: &Theme, text: &str) -> gpui::Div {
     div().text_sm().text_color(theme.text_muted).child(text.to_string())
 }
@@ -841,7 +943,11 @@ impl Render for ResponseView {
             Tab::Headers => format!("Headers{}", count(exchange.as_ref().map_or(0, |e| e.response.headers.len()))),
             Tab::Cookies => format!("Cookies{}", count(exchange.as_ref().map_or(0, |e| e.cookies.len()))),
             Tab::Timeline => "Timeline".to_string(),
-            Tab::Asserts => "Asserts".to_string(),
+            Tab::Asserts => match slot.and_then(|slot| slot.checks.as_ref()) {
+                Some(checks) if checks.failed() > 0 => format!("Asserts ✕{}", checks.failed()),
+                Some(checks) if checks.total() > 0 => format!("Asserts ✓{}", checks.total()),
+                _ => "Asserts".to_string(),
+            },
             Tab::History => format!("History{}", count(history_len)),
         });
         let view = cx.entity().downgrade();
@@ -857,7 +963,7 @@ impl Render for ResponseView {
 
         let content = match (self.active_tab, state, &exchange) {
             (Tab::History, _, _) => self.render_history(slot, cx),
-            (Tab::Asserts, _, _) => div().p_3().child(muted(&theme, "Asserts are not implemented yet.")).into_any_element(),
+            (Tab::Asserts, _, _) => self.render_checks(slot.and_then(|slot| slot.checks.as_ref()), cx),
             (Tab::Body, _, Some(exchange)) => self.render_body(exchange, cx),
             (Tab::Headers, _, Some(exchange)) => self.render_headers(exchange, cx),
             (Tab::Cookies, _, Some(exchange)) => self.render_cookies(exchange, cx),

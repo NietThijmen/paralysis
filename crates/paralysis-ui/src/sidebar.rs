@@ -10,7 +10,11 @@ use crate::theme::Theme;
 pub enum SidebarEvent {
     RequestSelected(Box<Request>),
     /// A request file that could not be read was clicked.
-    InvalidSelected { id: String, file: PathBuf, error: String },
+    InvalidSelected { id: String, file: PathBuf, error: String, conflicted: bool },
+    /// Another environment was picked; `None` for no environment.
+    EnvironmentChanged(Option<String>),
+    /// The unset secrets warning was clicked.
+    ShowSecrets,
 }
 
 /// The request tree, mirroring `requests/`, and the environment switcher.
@@ -25,6 +29,8 @@ pub struct Sidebar {
     environment_menu_open: bool,
     /// Files outside the tree that could not be read (config, environments, folders).
     problems: Vec<SharedString>,
+    /// `!secret` variables of the selected environment without a value.
+    unset_secrets: usize,
 }
 
 impl EventEmitter<SidebarEvent> for Sidebar {}
@@ -33,7 +39,7 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 enum Row<'a> {
     Folder { id: &'a str, name: &'a str, depth: usize, expanded: bool },
     Request { item: &'a Request, depth: usize },
-    Invalid { id: &'a str, name: &'a str, file: &'a PathBuf, error: &'a str, depth: usize },
+    Invalid { id: &'a str, name: &'a str, file: &'a PathBuf, error: &'a str, conflicted: bool, depth: usize },
 }
 
 impl Sidebar {
@@ -47,6 +53,14 @@ impl Sidebar {
             environment: None,
             environment_menu_open: false,
             problems: Vec::new(),
+            unset_secrets: 0,
+        }
+    }
+
+    pub fn set_unset_secrets(&mut self, count: usize, cx: &mut Context<Self>) {
+        if self.unset_secrets != count {
+            self.unset_secrets = count;
+            cx.notify();
         }
     }
 
@@ -84,8 +98,12 @@ impl Sidebar {
     }
 
     fn set_environment(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.environment = self.environments.get(ix).cloned();
+        let environment = self.environments.get(ix).cloned();
         self.environment_menu_open = false;
+        if environment != self.environment {
+            self.environment = environment.clone();
+            cx.emit(SidebarEvent::EnvironmentChanged(environment));
+        }
         cx.notify();
     }
 
@@ -101,8 +119,8 @@ impl Sidebar {
                         }
                     }
                     TreeNode::Request(item) => out.push(Row::Request { item, depth }),
-                    TreeNode::Invalid { id, name, file, error, .. } => {
-                        out.push(Row::Invalid { id, name, file, error, depth })
+                    TreeNode::Invalid { id, name, file, error, conflicted } => {
+                        out.push(Row::Invalid { id, name, file, error, conflicted: *conflicted, depth })
                     }
                 }
             }
@@ -130,6 +148,7 @@ impl Sidebar {
         self.selected = Some(match &event {
             SidebarEvent::RequestSelected(item) => item.id.clone(),
             SidebarEvent::InvalidSelected { id, .. } => id.clone(),
+            _ => return,
         });
         cx.emit(event);
         cx.notify();
@@ -168,6 +187,25 @@ impl Sidebar {
                     .child("Environment")
                     .child(div().text_color(theme.text).child(label)),
             )
+            .when(self.unset_secrets > 0, |this| {
+                let count = self.unset_secrets;
+                this.child(
+                    div()
+                        .id("unset-secrets")
+                        .px_3()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(theme.text))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::ShowSecrets)))
+                        .child(format!(
+                            "⚠ {count} secret{} without a value: set {}",
+                            if count == 1 { "" } else { "s" },
+                            if count == 1 { "it" } else { "them" }
+                        )),
+                )
+            })
             .when(self.environment_menu_open, |this| {
                 let selected = self.environments.iter().position(|name| Some(name) == self.environment.as_ref());
                 this.child(
@@ -238,7 +276,7 @@ impl Render for Sidebar {
                             })
                             .into_any_element()
                     }
-                    Row::Invalid { id, name, file, error, depth } => {
+                    Row::Invalid { id, name, file, error, conflicted, depth } => {
                         let selected = self.selected.as_deref() == Some(id);
                         let (id, file, error) = (id.to_string(), file.clone(), error.to_string());
                         base.id(SharedString::from(format!("invalid:{id}")))
@@ -250,10 +288,15 @@ impl Render for Sidebar {
                                     id: id.clone(),
                                     file: file.clone(),
                                     error: error.clone(),
+                                    conflicted,
                                 };
                                 this.select(event, cx)
                             }))
-                            .child(div().w(px(44.)).text_xs().text_color(theme.error).child("ERROR"))
+                            .child(div().w(px(44.)).text_xs().text_color(theme.error).child(if conflicted {
+                                "CONFLICT"
+                            } else {
+                                "ERROR"
+                            }))
                             .child(div().flex_1().min_w_0().truncate().child(name.to_string()))
                             .into_any_element()
                     }

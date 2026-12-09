@@ -16,7 +16,8 @@ use crate::actions::{
 };
 use crate::exchange;
 use crate::request_editor::{EditorEvent, RequestEditor};
-use crate::response_view::{ResponseState, ResponseView};
+use crate::model::{EditorInfo, ResolvedVar};
+use crate::response_view::{Checks, ResponseState, ResponseView};
 use crate::runtime::Network;
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::theme::Theme;
@@ -60,16 +61,29 @@ impl Workspace {
                 SidebarEvent::RequestSelected(item) => {
                     this.editor.update(cx, |editor, cx| editor.open((**item).clone(), window, cx));
                     this.response.update(cx, |response, cx| response.show(item.id.clone().into(), cx));
+                    this.state.selected = Some(item.id.clone());
+                    this.save_state();
+                    this.refresh_info(cx);
                 }
-                SidebarEvent::InvalidSelected { id, file, error } => {
-                    this.editor.update(cx, |editor, cx| editor.show_invalid(file.clone(), error.clone(), cx));
+                SidebarEvent::InvalidSelected { id, file, error, conflicted } => {
+                    let (file, error, conflicted) = (file.clone(), error.clone(), *conflicted);
+                    this.editor.update(cx, |editor, cx| editor.show_invalid(file, error, conflicted, cx));
                     this.response.update(cx, |response, cx| response.show(id.clone().into(), cx));
                 }
+                SidebarEvent::EnvironmentChanged(environment) => {
+                    this.state.environment = environment.clone();
+                    this.save_state();
+                    this.refresh_info(cx);
+                }
+                SidebarEvent::ShowSecrets => this.editor.update(cx, |editor, cx| editor.show_vars(cx)),
             }),
             cx.subscribe(&editor, |this, _, event, cx| match event {
                 EditorEvent::Edited { id, dirty } => {
                     this.sidebar.update(cx, |sidebar, cx| sidebar.set_edited(id.clone(), *dirty, cx));
+                    this.refresh_info(cx);
                 }
+                EditorEvent::PastedCurl(_) => {}
+                EditorEvent::SetSecret { name, value } => this.set_secret(name, value.clone(), cx),
             }),
         ];
 
@@ -142,7 +156,62 @@ impl Workspace {
         self.project = project;
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_workspace(tree, environments, environment, problems, cx));
         self.editor.update(cx, |editor, cx| editor.clear(cx));
+        self.refresh_info(cx);
         cx.notify();
+    }
+
+    fn environment(&self, cx: &App) -> Option<String> {
+        self.sidebar.read(cx).environment().map(str::to_string)
+    }
+
+    /// Tell the editor and sidebar about variables, inherited auth and unset secrets
+    /// for the open request and environment.
+    fn refresh_info(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project.as_ref() else { return };
+        let environment = self.environment(cx);
+        let env = environment.as_deref();
+        let unset_secrets: Vec<String> = project.unset_secrets(env).into_iter().map(str::to_string).collect();
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_unset_secrets(unset_secrets.len(), cx));
+        let Some(request) = self.editor.read(cx).request().cloned() else { return };
+
+        let scope = paralysis_vars::Scope::for_request(project, &request, env, self.state.runtime(env));
+        let secrets: std::collections::HashSet<&str> = project.secret_names().into_iter().collect();
+        let vars = scope
+            .all()
+            .into_iter()
+            .map(|(name, resolved)| {
+                let (value, source) = match resolved {
+                    Ok(resolved) => (Ok(resolved.value), resolved.source.to_string()),
+                    Err(err) => (Err(err.to_string()), String::new()),
+                };
+                let secret = secrets.contains(name.as_str()) || source.starts_with("local/secrets.yaml");
+                ResolvedVar { name, value, source, secret }
+            })
+            .collect();
+        let inherited_auth = match paralysis_resolve::effective_auth(project, &request) {
+            (auth, Some(folder)) => {
+                let file = if folder.is_empty() {
+                    "requests/_folder.yaml".to_string()
+                } else {
+                    format!("requests/{folder}/_folder.yaml")
+                };
+                Some(format!("{} auth from {file}", auth.kind.label()))
+            }
+            _ => None,
+        };
+        let info = EditorInfo { environment, vars, inherited_auth, unset_secrets };
+        self.editor.update(cx, |editor, cx| editor.set_info(info, cx));
+    }
+
+    /// Store a secret's value in `local/secrets.yaml`, for the selected environment.
+    fn set_secret(&mut self, name: &str, value: String, cx: &mut Context<Self>) {
+        let environment = self.environment(cx);
+        let Some(project) = self.project.as_mut() else { return };
+        project.secrets.set(environment.as_deref(), name, value);
+        if let Err(err) = project.secrets.save(&project.dir) {
+            self.editor.update(cx, |editor, cx| editor.set_save_error(err.to_string(), cx));
+        }
+        self.refresh_info(cx);
     }
 
     /// Create `.paralysis/` in the start folder and load it.
@@ -162,7 +231,7 @@ impl Workspace {
 
         let id: SharedString = item.id.clone().into();
         let Some(project) = self.project.as_ref() else { return };
-        let environment = self.sidebar.read(cx).environment().map(str::to_string);
+        let environment = self.environment(cx);
         let history = History::new(&project.dir);
         let ctx = Resolve {
             environment: environment.as_deref(),
@@ -191,10 +260,18 @@ impl Workspace {
         let network = Network::get(cx);
         let client = network.client();
         let request_id = item.id.clone();
+        let runtime_env = environment.clone();
         // Send, record in history and prepare the body for display, all off the UI
         // thread. A history that cannot be written does not cost the response.
         let handle = network.spawn(async move {
             let executed = paralysis_resolve::execute(&client, &prepared, cached).await;
+            let checks = Checks {
+                asserts: executed.asserts.clone(),
+                tests: executed.report.tests.clone(),
+                logs: executed.report.logs.clone(),
+                script_error: executed.script_error.clone(),
+            };
+            let vars = executed.report.vars.clone();
             let outcome = match executed.result {
                 Ok(response) => Outcome::Response { response, body_truncated: false },
                 Err(message) => Outcome::Failed { message, elapsed: started.elapsed() },
@@ -207,7 +284,7 @@ impl Workspace {
                     None
                 }
             };
-            (exchange::prepare(entry), recorded, executed.new_token)
+            (exchange::prepare(entry), recorded, executed.new_token, checks, vars)
         });
         let abort = handle.abort_handle();
 
@@ -224,13 +301,23 @@ impl Workspace {
                 }
                 this.in_flight = None;
                 match result {
-                    Ok((state, recorded, new_token)) => {
+                    Ok((state, recorded, new_token, checks, vars)) => {
+                        let mut changed = false;
                         if let Some((key, token)) = new_token {
                             this.state.tokens.insert(key, token);
+                            changed = true;
+                        }
+                        // Values from extract and scripts are kept per environment.
+                        for (name, value) in vars {
+                            this.state.set_runtime(runtime_env.as_deref(), &name, value);
+                            changed = true;
+                        }
+                        if changed {
                             this.save_state();
+                            this.refresh_info(cx);
                         }
                         this.response.update(cx, |response, cx| {
-                            response.finish(task_id.clone(), state, sent_at, recorded, cx)
+                            response.finish(task_id.clone(), state, sent_at, recorded, checks, cx)
                         })
                     }
                     Err(join) => {

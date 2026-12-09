@@ -40,6 +40,19 @@ pub struct Theme {
     pub phase_tls: Hsla,
     pub phase_waiting: Hsla,
     pub phase_download: Hsla,
+
+    /// Code: JSON keys, XML tags and GraphQL fields.
+    pub syntax_key: Hsla,
+    pub syntax_string: Hsla,
+    pub syntax_number: Hsla,
+    /// `true`, `null`, GraphQL keywords, XML attributes.
+    pub syntax_keyword: Hsla,
+    pub syntax_punctuation: Hsla,
+    pub syntax_comment: Hsla,
+    /// `{{ variables }}`.
+    pub syntax_variable: Hsla,
+    /// A `{{ variable }}` that cannot be resolved.
+    pub syntax_variable_error: Hsla,
 }
 
 impl Global for Theme {}
@@ -82,6 +95,15 @@ impl Theme {
             phase_tls: rgb(0xb07fe0).into(),
             phase_waiting: rgb(0x5fb865).into(),
             phase_download: rgb(0x3574f0).into(),
+
+            syntax_key: rgb(0x9cc4f5).into(),
+            syntax_string: rgb(0x8fc78a).into(),
+            syntax_number: rgb(0xe5b672).into(),
+            syntax_keyword: rgb(0xc59ae8).into(),
+            syntax_punctuation: rgb(0x8c8f94).into(),
+            syntax_comment: rgb(0x6f737a).into(),
+            syntax_variable: rgb(0x4fc1c1).into(),
+            syntax_variable_error: rgb(0xe06c6c).into(),
         }
     }
 
