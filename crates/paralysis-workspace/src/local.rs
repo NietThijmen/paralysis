@@ -107,7 +107,8 @@ pub struct State {
     /// Save edits automatically.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub autosave: bool,
-    /// `dark`, `light`, or unset to follow the system.
+    /// A theme id (`dark`, `light`, `catppuccin-mocha`, `dracula`, …; see the UI's
+    /// `THEMES`), or unset to follow the system.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
     /// Values set by `extract` and scripts, per environment ([`NO_ENVIRONMENT`] when

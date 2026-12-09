@@ -18,11 +18,15 @@ actions!(
         CopyAsCurlRaw,
         ImportDocument,
         CommandPalette,
-        ThemeDark,
-        ThemeLight,
-        ThemeSystem,
     ]
 );
+
+/// Switch to a theme from [`crate::theme::THEMES`] by id, or follow the system with `None`.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = paralysis, no_json)]
+pub struct SetTheme {
+    pub id: Option<&'static str>,
+}
 
 /// Key context set on the main window's root view.
 pub(crate) const WORKSPACE_CONTEXT: &str = "Workspace";
@@ -84,17 +88,22 @@ pub(crate) fn init(cx: &mut App) {
         Menu {
             name: "View".into(),
             items: vec![
-                MenuItem::action("Dark Theme", ThemeDark),
-                MenuItem::action("Light Theme", ThemeLight),
-                MenuItem::action("Follow System Theme", ThemeSystem),
+                MenuItem::action("Follow System Theme", SetTheme { id: None }),
+                MenuItem::submenu(Menu {
+                    name: "Theme".into(),
+                    items: crate::theme::THEMES
+                        .iter()
+                        .map(|(id, name)| MenuItem::action(*name, SetTheme { id: Some(id) }))
+                        .collect(),
+                }),
             ],
         },
     ]);
 }
 
 /// Every command, for the command palette: label, shortcut and the action.
-pub(crate) fn commands() -> Vec<(&'static str, &'static str, Box<dyn gpui::Action>)> {
-    vec![
+pub(crate) fn commands() -> Vec<(String, &'static str, Box<dyn gpui::Action>)> {
+    let fixed: Vec<(&'static str, &'static str, Box<dyn gpui::Action>)> = vec![
         ("Send request", "⌘↩", Box::new(SendRequest)),
         ("Cancel request", "⌘.", Box::new(CancelRequest)),
         ("Save request", "⌘S", Box::new(SaveRequest)),
@@ -107,9 +116,15 @@ pub(crate) fn commands() -> Vec<(&'static str, &'static str, Box<dyn gpui::Actio
         ("Copy as curl", "⇧⌘C", Box::new(CopyAsCurl)),
         ("Copy as curl with {{ variables }}", "", Box::new(CopyAsCurlRaw)),
         ("Import OpenAPI or Insomnia…", "", Box::new(ImportDocument)),
-        ("Theme: dark", "", Box::new(ThemeDark)),
-        ("Theme: light", "", Box::new(ThemeLight)),
-        ("Theme: follow the system", "", Box::new(ThemeSystem)),
+        ("Theme: follow the system", "", Box::new(SetTheme { id: None })),
         ("Quit", "⌘Q", Box::new(Quit)),
-    ]
+    ];
+    let mut commands: Vec<(String, &'static str, Box<dyn gpui::Action>)> =
+        fixed.into_iter().map(|(label, keys, action)| (label.to_string(), keys, action)).collect();
+    let quit = commands.pop();
+    for (id, name) in crate::theme::THEMES {
+        commands.push((format!("Theme: {name}"), "", Box::new(SetTheme { id: Some(id) })));
+    }
+    commands.extend(quit);
+    commands
 }

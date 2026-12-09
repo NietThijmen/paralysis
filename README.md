@@ -30,7 +30,9 @@ No database, no cloud sync, no Electron.
   for every redirect hop, a history of every send that can be compared, a cookie jar, and
   a body view with search and a JSON path filter.
 - **Native and non-blocking.** Requests run on a tokio runtime off the UI thread and can
-  be cancelled at any time. Dark and light themes, following the system by default.
+  be cancelled at any time. Dark and light themes, following the system by default, plus
+  Catppuccin (all four flavors), Dracula, Nord, Gruvbox, Solarized, Tokyo Night and
+  One Dark.
 
 ### Sidebar
 

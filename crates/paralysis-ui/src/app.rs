@@ -537,9 +537,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::copy_as_curl_raw))
             .on_action(cx.listener(Self::import_document))
             .on_action(cx.listener(Self::command_palette))
-            .on_action(cx.listener(|this, _: &crate::actions::ThemeDark, window, cx| this.set_theme(Some("dark"), window, cx)))
-            .on_action(cx.listener(|this, _: &crate::actions::ThemeLight, window, cx| this.set_theme(Some("light"), window, cx)))
-            .on_action(cx.listener(|this, _: &crate::actions::ThemeSystem, window, cx| this.set_theme(None, window, cx)))
+            .on_action(cx.listener(|this, action: &crate::actions::SetTheme, window, cx| this.set_theme(action.id, window, cx)))
             .relative()
             .flex()
             .child(
