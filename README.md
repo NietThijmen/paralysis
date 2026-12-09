@@ -108,6 +108,10 @@ cargo run --release              # open the workspace found from the current dir
 cargo run --release -- path/to/project
 ```
 
+To build from source and put `paralysis` on your `PATH`, run `cargo install --path .`
+from the repository root. It builds a release binary into `~/.cargo/bin`, which rustup
+already adds to your `PATH`. Run it again after pulling to update.
+
 Paralysis finds the workspace by walking up from the start directory to the first
 `.paralysis/` folder, the way git finds `.git/`. If there is none, it offers to create
 one, with a `config.yaml`, empty `requests/` and `environments/` folders and a
