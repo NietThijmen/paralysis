@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use gpui::{div, prelude::*, Action, Context, Entity, EventEmitter, Focusable, SharedString, Subscription, Window};
 
@@ -6,7 +7,7 @@ use crate::actions::{CancelRequest, SendRequest};
 use crate::components::{
     KeyValueEditor, KeyValueEvent, MethodBadge, PopupMenu, Segmented, TabBar, TextInput, TextInputEvent,
 };
-use crate::model::{AuthKind, BodyKind, Method, RequestItem};
+use crate::model::{AuthKind, BodyKind, Method, Request};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,19 +41,22 @@ impl Tab {
 
 pub enum EditorEvent {
     /// The open request was edited. `dirty` is false when the edits were undone.
-    Edited { id: SharedString, dirty: bool },
+    Edited { id: String, dirty: bool },
 }
 
 /// Method, URL and the tabbed editor for the open request.
 ///
-/// Edits are kept in memory per request, so switching away and back keeps them, until
-/// saving exists.
+/// Edits are kept in memory per request, so switching away and back keeps them until
+/// they are saved.
 pub struct RequestEditor {
     /// The request as loaded, to tell whether the draft differs.
-    original: Option<RequestItem>,
+    original: Option<Request>,
     /// The request as edited; what Send sends.
-    draft: Option<RequestItem>,
-    drafts: HashMap<SharedString, RequestItem>,
+    draft: Option<Request>,
+    drafts: HashMap<String, Request>,
+    /// A request file that could not be read, shown instead of an editor.
+    invalid: Option<(PathBuf, SharedString)>,
+    save_error: Option<SharedString>,
     active_tab: Tab,
     method_menu_open: bool,
     sending: bool,
@@ -92,6 +96,8 @@ impl RequestEditor {
             original: None,
             draft: None,
             drafts: HashMap::new(),
+            invalid: None,
+            save_error: None,
             active_tab: Tab::Params,
             method_menu_open: false,
             sending: false,
@@ -108,9 +114,11 @@ impl RequestEditor {
     }
 
     /// Show `request`, or the edits made to it earlier in this session.
-    pub fn open(&mut self, request: RequestItem, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.drafts.get(&request.id).cloned().unwrap_or_else(|| request.clone());
         self.original = Some(request);
+        self.invalid = None;
+        self.save_error = None;
         self.method_menu_open = false;
         self.body_error = None;
         self.load_inputs(&draft, cx);
@@ -124,9 +132,51 @@ impl RequestEditor {
         cx.notify();
     }
 
+    /// Show why a request file could not be read, instead of editing it.
+    pub fn show_invalid(&mut self, file: PathBuf, error: String, cx: &mut Context<Self>) {
+        self.original = None;
+        self.draft = None;
+        self.method_menu_open = false;
+        self.invalid = Some((file, error.into()));
+        cx.notify();
+    }
+
+    /// Close whatever is open, e.g. after the workspace was replaced.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.original = None;
+        self.draft = None;
+        self.drafts.clear();
+        self.invalid = None;
+        self.save_error = None;
+        cx.notify();
+    }
+
     /// The request as currently edited.
-    pub fn request(&self) -> Option<&RequestItem> {
+    pub fn request(&self) -> Option<&Request> {
         self.draft.as_ref()
+    }
+
+    /// Whether the open request has edits that are not saved.
+    pub fn is_dirty(&self) -> bool {
+        match (&self.draft, &self.original) {
+            (Some(draft), Some(original)) => !draft.same_content(original),
+            _ => false,
+        }
+    }
+
+    /// The open request was written to disk as `saved`: it is the new original.
+    pub fn mark_saved(&mut self, saved: Request, cx: &mut Context<Self>) {
+        self.save_error = None;
+        if let Some(draft) = self.draft.as_mut().filter(|draft| draft.id == saved.id) {
+            draft.file = saved.file.clone();
+            self.original = Some(saved);
+            self.draft_changed(cx);
+        }
+    }
+
+    pub fn set_save_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.save_error = Some(error.into());
+        cx.notify();
     }
 
     pub fn set_sending(&mut self, sending: bool, cx: &mut Context<Self>) {
@@ -136,7 +186,7 @@ impl RequestEditor {
         }
     }
 
-    fn load_inputs(&mut self, request: &RequestItem, cx: &mut Context<Self>) {
+    fn load_inputs(&mut self, request: &Request, cx: &mut Context<Self>) {
         self.url.update(cx, |input, cx| input.set_text(request.url.clone(), cx));
         self.query.update(cx, |table, cx| table.set_rows(&request.query, cx));
         self.headers.update(cx, |table, cx| table.set_rows(&request.headers, cx));
@@ -211,7 +261,7 @@ impl RequestEditor {
         }
     }
 
-    fn render_url_bar(&self, request: &RequestItem, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_url_bar(&self, request: &Request, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let editor = cx.entity().downgrade();
 
@@ -290,7 +340,7 @@ impl RequestEditor {
             .child(send_button)
     }
 
-    fn render_tab_content(&self, request: &RequestItem, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_tab_content(&self, request: &Request, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
         let editor = cx.entity().downgrade();
         let muted = |text: &str| div().text_color(theme.text_muted).child(text.to_string());
@@ -321,6 +371,10 @@ impl RequestEditor {
             Tab::Auth => {
                 let kind = request.auth.kind;
                 let fields = match kind {
+                    AuthKind::Inherit => {
+                        muted("Uses the folder's auth. Folder auth is not applied yet, so this sends no auth.")
+                            .into_any_element()
+                    }
                     AuthKind::None => muted("No auth. Set an Authorization header yourself, or pick a type.").into_any_element(),
                     AuthKind::Bearer => labeled("Token", self.token.clone()).into_any_element(),
                     AuthKind::Basic => div()
@@ -343,7 +397,7 @@ impl RequestEditor {
                             }),
                     )
                     .child(fields)
-                    .when(kind != AuthKind::None, |this| {
+                    .when(matches!(kind, AuthKind::Bearer | AuthKind::Basic), |this| {
                         this.child(muted("An Authorization header in the Headers tab takes precedence."))
                     })
                     .into_any_element()
@@ -402,6 +456,21 @@ impl Render for RequestEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
 
+        if let Some((file, error)) = &self.invalid {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .size_full()
+                .p_4()
+                .text_sm()
+                .child(div().text_color(theme.error).child("This request file could not be read"))
+                .child(div().text_color(theme.text_muted).font_family(theme.font_mono.clone()).child(file.display().to_string()))
+                .child(div().font_family(theme.font_mono.clone()).child(error.clone()))
+                .child(div().text_color(theme.text_muted).child("Fix the file on disk and reopen Paralysis to load it."))
+                .into_any_element();
+        }
+
         let Some(request) = self.draft.clone() else {
             return div()
                 .flex()
@@ -410,7 +479,8 @@ impl Render for RequestEditor {
                 .justify_center()
                 .text_sm()
                 .text_color(theme.text_muted)
-                .child("Select a request in the sidebar");
+                .child("Select a request in the sidebar")
+                .into_any_element();
         };
 
         let count = |n: usize| if n == 0 { String::new() } else { format!(" {n}") };
@@ -418,7 +488,7 @@ impl Render for RequestEditor {
         let labels = TABS.map(|tab| match tab {
             Tab::Params => format!("Params{}", count(enabled(&request.query))),
             Tab::Headers => format!("Headers{}", count(enabled(&request.headers))),
-            Tab::Auth if request.auth.kind != AuthKind::None => "Auth •".to_string(),
+            Tab::Auth if matches!(request.auth.kind, AuthKind::Bearer | AuthKind::Basic) => "Auth •".to_string(),
             Tab::Body if request.body.kind != BodyKind::None => "Body •".to_string(),
             tab => tab.label().to_string(),
         });
@@ -451,5 +521,19 @@ impl Render for RequestEditor {
                     .text_sm()
                     .child(self.render_tab_content(&request, cx)),
             )
+            .when_some(self.save_error.clone(), |this, error| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .px_3()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.error)
+                        .child(format!("Could not save: {error}")),
+                )
+            })
+            .into_any_element()
     }
 }

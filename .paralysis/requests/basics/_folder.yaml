@@ -1,0 +1,6 @@
+order:
+  - get
+  - post-json
+  - post-form
+  - headers
+  - delete

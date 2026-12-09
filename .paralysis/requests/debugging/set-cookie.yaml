@@ -1,0 +1,5 @@
+method: GET
+url: /response-headers
+query:
+  Set-Cookie: flavor=oatmeal; Path=/; HttpOnly
+  Cache-Control: no-store

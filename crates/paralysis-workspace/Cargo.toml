@@ -1,0 +1,13 @@
+[package]
+name = "paralysis-workspace"
+version.workspace = true
+edition.workspace = true
+description = "Finds, loads and writes a Paralysis workspace (.paralysis/)"
+
+[dependencies]
+indexmap.workspace = true
+serde.workspace = true
+serde_yaml_ng.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

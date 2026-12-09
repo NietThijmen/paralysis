@@ -20,14 +20,15 @@ pub use theme::Theme;
 
 use gpui::{App, Application};
 
-/// Start the GUI. Blocks until the application quits.
-pub fn run() {
+/// Start the GUI for the workspace found from `start_dir` upwards. Blocks until the
+/// application quits.
+pub fn run(start_dir: std::path::PathBuf) {
     Application::new().run(|cx: &mut App| {
         theme::init(cx);
         actions::init(cx);
         components::init(cx);
         runtime::init(cx);
-        app::open_main_window(cx);
+        app::open_main_window(start_dir, cx);
         cx.activate(true);
     });
 }

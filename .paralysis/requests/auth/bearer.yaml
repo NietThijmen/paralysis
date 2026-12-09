@@ -1,0 +1,5 @@
+method: GET
+url: /bearer
+auth:
+  type: bearer
+  token: demo-token

@@ -13,8 +13,13 @@ tokio = { version = "1.54.1", features = ["full"] }
 base64 = "0.22.1"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 unicode-segmentation = "1.14.0"
+indexmap = { version = "2.14.2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10.0"
+tempfile = "3"
 paralysis-http = { path = "crates/paralysis-http" }
 paralysis-ui = { path = "crates/paralysis-ui" }
+paralysis-workspace = { path = "crates/paralysis-workspace" }
 
 [package]
 name = "paralysis"

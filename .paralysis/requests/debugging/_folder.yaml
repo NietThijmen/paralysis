@@ -1,0 +1,9 @@
+order:
+  - redirects
+  - not-found
+  - server-error
+  - slow
+  - set-cookie
+  - html
+  - binary
+  - unresolved-variable

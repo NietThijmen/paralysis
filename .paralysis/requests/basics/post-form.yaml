@@ -1,0 +1,7 @@
+method: POST
+url: /post
+body:
+  type: form
+  content: |-
+    name=Test User
+    role=admin

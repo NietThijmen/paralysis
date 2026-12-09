@@ -8,6 +8,7 @@ description = "GPUI front end for Paralysis"
 base64.workspace = true
 gpui.workspace = true
 paralysis-http.workspace = true
+paralysis-workspace.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 unicode-segmentation.workspace = true

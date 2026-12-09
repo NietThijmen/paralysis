@@ -1,0 +1,11 @@
+method: POST
+url: /post
+headers:
+  X-Request-Id: demo-1
+body:
+  type: json
+  content: |-
+    {
+      "email": "me@example.com",
+      "name": "Test User"
+    }
