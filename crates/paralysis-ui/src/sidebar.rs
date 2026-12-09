@@ -93,7 +93,7 @@ impl Sidebar {
         fn walk<'a>(nodes: &'a [TreeNode], depth: usize, collapsed: &HashSet<String>, out: &mut Vec<Row<'a>>) {
             for node in nodes {
                 match node {
-                    TreeNode::Folder { id, name, children } => {
+                    TreeNode::Folder { id, name, children, .. } => {
                         let expanded = !collapsed.contains(id);
                         out.push(Row::Folder { id, name, depth, expanded });
                         if expanded {
@@ -101,7 +101,7 @@ impl Sidebar {
                         }
                     }
                     TreeNode::Request(item) => out.push(Row::Request { item, depth }),
-                    TreeNode::Invalid { id, name, file, error } => {
+                    TreeNode::Invalid { id, name, file, error, .. } => {
                         out.push(Row::Invalid { id, name, file, error, depth })
                     }
                 }

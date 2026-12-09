@@ -5,8 +5,12 @@ use serde_yaml_ng::{Mapping, Value};
 use crate::request::KeyValue;
 
 /// Parse a document whose top level is a mapping. An empty file is an empty mapping.
+pub(crate) fn has_conflict_markers(text: &str) -> bool {
+    text.lines().any(|line| line.starts_with("<<<<<<<") || line.starts_with(">>>>>>>"))
+}
+
 pub(crate) fn parse_mapping(text: &str) -> Result<Mapping, String> {
-    if text.lines().any(|line| line.starts_with("<<<<<<<") || line.starts_with(">>>>>>>")) {
+    if has_conflict_markers(text) {
         return Err("the file has unresolved git merge conflict markers".into());
     }
     let mut value: Value = serde_yaml_ng::from_str(text).map_err(|err| err.to_string())?;

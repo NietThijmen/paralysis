@@ -384,6 +384,7 @@ impl RequestEditor {
                         .child(labeled("Username", self.username.clone()))
                         .child(labeled("Password", self.password.clone()))
                         .into_any_element(),
+                    other => muted(&format!("{} auth is edited in the request file.", other.label())).into_any_element(),
                 };
                 div()
                     .flex()

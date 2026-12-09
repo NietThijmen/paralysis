@@ -50,6 +50,7 @@ pub fn to_http(item: &Request, defaults: &Defaults) -> Result<HttpRequest, Strin
             let encoded = base64::engine::general_purpose::STANDARD.encode(credentials);
             request.headers.push(("Authorization".into(), format!("Basic {encoded}")));
         }
+        kind => return Err(format!("{} auth is not supported yet", kind.label())),
     }
 
     if let Some(content_type) = item.body.kind.content_type() {
@@ -201,7 +202,7 @@ mod tests {
     #[test]
     fn encodes_bodies() {
         let mut request = item("/a");
-        request.body = paralysis_workspace::RequestBody { kind: BodyKind::Form, content: "name=Test User\na&b=c=d".into() };
+        request.body = paralysis_workspace::RequestBody::text(BodyKind::Form, "name=Test User\na&b=c=d");
         let http = to_http(&request, &defaults("http://h")).unwrap();
         let Body::Bytes { content_type, data } = http.body else { panic!() };
         assert_eq!(content_type.as_deref(), Some("application/x-www-form-urlencoded"));

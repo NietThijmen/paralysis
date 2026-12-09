@@ -5,6 +5,9 @@
 //! and tests can use it on its own.
 
 pub mod config;
+pub mod local;
+pub mod ops;
+pub mod options;
 pub mod request;
 mod tree;
 mod writer;
@@ -18,9 +21,14 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexMap;
 use serde_yaml_ng::Value;
 
-pub use config::{Config, Defaults};
-pub use request::{Auth, AuthKind, BodyKind, KeyValue, Method, Request, RequestBody};
-pub use tree::{replace_request, TreeNode};
+pub use config::{Config, Defaults, HistorySettings, Variable};
+pub use local::{CachedToken, Secrets, State};
+pub use options::Options;
+pub use request::{
+    ApiKeyIn, Auth, AuthKind, BodyKind, FormPart, KeyValue, Method, OAuth2, OAuthGrant, Request, RequestBody, Script,
+    Scripts,
+};
+pub use tree::{replace_request, FolderSettings, TreeNode, FOLDER_FILE};
 
 /// The folder that marks a workspace.
 pub const DIR_NAME: &str = ".paralysis";
@@ -85,7 +93,7 @@ impl std::error::Error for Error {
 pub struct Environment {
     /// The file name without `.yaml`.
     pub name: String,
-    pub variables: IndexMap<String, Value>,
+    pub variables: IndexMap<String, Variable>,
 }
 
 #[derive(Clone, Debug)]
@@ -95,7 +103,11 @@ pub struct Workspace {
     pub config: Config,
     /// Sorted by name.
     pub environments: Vec<Environment>,
+    /// Settings from `requests/_folder.yaml`, inherited by every request.
+    pub root: FolderSettings,
     pub tree: Vec<TreeNode>,
+    /// `local/secrets.yaml`.
+    pub secrets: Secrets,
     /// Files that could not be read. Requests that fail to load are in `tree` as
     /// [`TreeNode::Invalid`] instead.
     pub problems: Vec<Problem>,
@@ -126,9 +138,21 @@ impl Workspace {
         let environments = load_environments(&dir.join("environments"), &mut problems);
 
         let requests = dir.join("requests");
-        let tree = if requests.is_dir() { tree::load_folder(&requests, "", &mut problems).1 } else { Vec::new() };
+        let (root, tree) =
+            if requests.is_dir() { tree::load_folder(&requests, "", &mut problems) } else { Default::default() };
 
-        Ok(Workspace { dir: dir.to_path_buf(), config, environments, tree, problems })
+        let secrets = Secrets::load(dir).unwrap_or_else(|err| {
+            problems.push(Problem::new(&Secrets::path(dir), err.to_string()));
+            Secrets::default()
+        });
+
+        Ok(Workspace { dir: dir.to_path_buf(), config, environments, root, tree, secrets, problems })
+    }
+
+    /// Read everything from disk again.
+    pub fn reload(&mut self) -> Result<(), Error> {
+        *self = Workspace::load(&self.dir)?;
+        Ok(())
     }
 
     /// Create `.paralysis/` in `project`, with a config, a `.gitignore` for `local/`
@@ -183,6 +207,54 @@ impl Workspace {
             .or_else(|| self.environments.first())
     }
 
+    pub fn environment(&self, name: &str) -> Option<&Environment> {
+        self.environments.iter().find(|env| env.name == name)
+    }
+
+    /// The settings of every folder from the root down to the one holding request
+    /// `id`, root first. Folders that are not in the tree are skipped.
+    pub fn folder_chain(&self, id: &str) -> Vec<(&str, &FolderSettings)> {
+        let mut chain = vec![("", &self.root)];
+        let mut nodes = &self.tree[..];
+        let mut prefix = String::new();
+        let parts: Vec<&str> = id.split('/').collect();
+        for part in &parts[..parts.len().saturating_sub(1)] {
+            prefix = ops::join_id(&prefix, part);
+            match nodes.iter().find(|node| node.id() == prefix) {
+                Some(TreeNode::Folder { id, settings, children, .. }) => {
+                    chain.push((id.as_str(), settings));
+                    nodes = children;
+                }
+                _ => break,
+            }
+        }
+        chain
+    }
+
+    /// Names declared `!secret` in `config.yaml` or any environment.
+    pub fn secret_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = std::iter::once(&self.config.variables)
+            .chain(self.environments.iter().map(|env| &env.variables))
+            .flat_map(|vars| vars.iter().filter(|(_, v)| v.is_secret()).map(|(name, _)| name.as_str()))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// Secrets of `environment` (and of config.yaml) that have no value in
+    /// `local/secrets.yaml`.
+    pub fn unset_secrets(&self, environment: Option<&str>) -> Vec<&str> {
+        let env = environment.and_then(|name| self.environment(name));
+        let mut names: Vec<&str> = std::iter::once(&self.config.variables)
+            .chain(env.map(|env| &env.variables))
+            .flat_map(|vars| vars.iter().filter(|(_, v)| v.is_secret()).map(|(name, _)| name.as_str()))
+            .filter(|name| self.secrets.get(environment, name).is_none_or(|value| value.is_empty()))
+            .collect();
+        names.dedup();
+        names
+    }
+
     /// Where a request with `id` lives when it has no file yet.
     pub fn request_path(&self, id: &str) -> PathBuf {
         let mut path = self.requests_dir();
@@ -194,6 +266,7 @@ impl Workspace {
     /// Write `request` to its file, changing only the fields that differ from what is
     /// on disk, and update the tree. Returns the request as saved.
     pub fn save_request(&mut self, request: &Request) -> Result<Request, Error> {
+        self.check_no_secret_values(request)?;
         let mut request = request.clone();
         if request.file.as_os_str().is_empty() {
             request.file = self.request_path(&request.id);
@@ -211,6 +284,26 @@ impl Workspace {
         }
         replace_request(&mut self.tree, &request);
         Ok(request)
+    }
+}
+
+impl Workspace {
+    /// A tracked file must never hold a real value for a `!secret` variable: only a
+    /// reference such as `{{ env.TOKEN }}` is allowed.
+    fn check_no_secret_values(&self, request: &Request) -> Result<(), Error> {
+        let secrets = self.secret_names();
+        for row in &request.variables {
+            let name = row.name.trim();
+            if row.enabled && secrets.contains(&name) && !row.value.is_empty() && !row.value.contains("{{") {
+                return Err(Error::Invalid {
+                    path: request.file.clone(),
+                    message: format!(
+                        "`{name}` is a secret: put its value in .paralysis/local/secrets.yaml, not in a tracked request file"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
