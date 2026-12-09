@@ -1,0 +1,11 @@
+[package]
+name = "paralysis-git"
+version.workspace = true
+edition.workspace = true
+description = "Read-only git status of a Paralysis workspace's request files, through libgit2"
+
+[dependencies]
+git2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

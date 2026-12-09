@@ -31,7 +31,10 @@ regex = "1.13"
 notify-debouncer-full = "0.8"
 similar = "3.2"
 futures = "0.3"
+# libgit2 without network or ssh: status only.
+git2 = { version = "0.21", default-features = false }
 rhai = { version = "1.27", features = ["sync", "serde", "no_module"] }
+paralysis-git = { path = "crates/paralysis-git" }
 paralysis-history = { path = "crates/paralysis-history" }
 paralysis-cli = { path = "crates/paralysis-cli" }
 paralysis-http = { path = "crates/paralysis-http" }

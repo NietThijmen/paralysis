@@ -1,0 +1,9 @@
+name: API key in a header
+method: GET
+url: /headers
+auth:
+  type: api_key
+  name: X-Api-Key
+  value: '{{ $uuid }}'
+assert:
+- body.headers.X-Api-Key exists

@@ -1,6 +1,6 @@
+name: Basic (inherited from the folder)
 method: GET
-url: /basic-auth/user/passwd
-auth:
-  type: basic
-  username: user
-  password: passwd
+url: /basic-auth/{{ username }}/{{ password }}
+assert:
+- status == 200
+- body.authorized == true

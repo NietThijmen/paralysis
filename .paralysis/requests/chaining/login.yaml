@@ -1,0 +1,18 @@
+name: Log in
+description: |
+  Pretends to log in: httpbingo echoes the JSON back, and `extract` keeps the
+  token as a runtime variable for the next request. Send this one first.
+method: POST
+url: /anything/login
+body:
+  type: json
+  content: |
+    {
+      "username": "{{ username }}",
+      "token": "tok-{{ $randomInt }}"
+    }
+extract:
+  token: body.json.token
+assert:
+- status == 200
+- body.json.username == "{{ username }}"

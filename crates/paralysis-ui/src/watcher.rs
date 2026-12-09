@@ -50,6 +50,25 @@ pub fn watch(workspace_dir: &Path) -> Result<(Watcher, UnboundedReceiver<Vec<Pat
     Ok((Watcher { _debouncer: debouncer }, rx))
 }
 
+/// Watch a repository's `.git` folder (not recursively) for what commits, staging and
+/// checkouts touch: `index`, `HEAD` and the merge state.
+pub fn watch_git(git_dir: &Path) -> Result<(Watcher, UnboundedReceiver<()>), String> {
+    const NAMES: [&str; 4] = ["index", "HEAD", "MERGE_HEAD", "ORIG_HEAD"];
+    let (tx, rx) = unbounded();
+    let mut debouncer = new_debouncer(Duration::from_millis(300), None, move |result: DebounceEventResult| {
+        let Ok(events) = result else { return };
+        let relevant = events.iter().flat_map(|event| &event.event.paths).any(|path| {
+            path.file_name().is_some_and(|name| NAMES.iter().any(|n| name.to_string_lossy() == *n))
+        });
+        if relevant {
+            tx.unbounded_send(()).ok();
+        }
+    })
+    .map_err(|err| err.to_string())?;
+    debouncer.watch(git_dir, RecursiveMode::NonRecursive).map_err(|err| err.to_string())?;
+    Ok((Watcher { _debouncer: debouncer }, rx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,9 +2,13 @@ name: Paralysis demo
 version: 1
 
 defaults:
-  # Variables are not resolved yet, so this is a literal URL for now.
-  base_url: https://httpbingo.org
+  base_url: '{{ base_url }}'
+  timeout: 30s
   headers:
     User-Agent: paralysis/0.1
 
 default_environment: local
+
+history:
+  keep: 20
+  max_body: 5MB

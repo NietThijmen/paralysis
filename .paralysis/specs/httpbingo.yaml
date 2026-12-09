@@ -1,0 +1,50 @@
+# A small OpenAPI document for a few httpbingo endpoints, imported into
+# requests/imported with:
+#   paralysis import openapi .paralysis/specs/httpbingo.yaml --into imported
+# Change it and import again: requests you did not edit follow along.
+openapi: 3.1.0
+info:
+  title: httpbingo
+  version: "1"
+servers:
+  - url: https://httpbingo.org
+tags:
+  - name: Status
+  - name: Echo
+paths:
+  /status/{code}:
+    get:
+      tags: [Status]
+      operationId: getStatus
+      summary: Respond with a status code
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: integer, example: 418 }
+  /post:
+    post:
+      tags: [Echo]
+      operationId: echoPost
+      summary: Echo a JSON body
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Order" }
+  /get:
+    get:
+      tags: [Echo]
+      operationId: echoGet
+      summary: Echo the query
+      parameters:
+        - { name: page, in: query, required: true, schema: { type: integer, default: 1 } }
+        - { name: sort, in: query, schema: { type: string, enum: [asc, desc] } }
+components:
+  schemas:
+    Order:
+      type: object
+      properties:
+        id: { type: string, format: uuid, readOnly: true }
+        item: { type: string, example: coffee }
+        quantity: { type: integer, example: 2 }
+        rush: { type: [boolean, "null"] }

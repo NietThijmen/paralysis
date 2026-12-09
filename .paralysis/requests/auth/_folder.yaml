@@ -1,0 +1,6 @@
+name: Auth
+# Requests here inherit this unless they set their own auth.
+auth:
+  type: basic
+  username: '{{ username }}'
+  password: '{{ password }}'

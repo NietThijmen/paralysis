@@ -1,0 +1,11 @@
+name: Who am I
+description: Uses the token that "Log in" extracted.
+method: GET
+url: /bearer
+auth:
+  type: bearer
+  token: '{{ token }}'
+assert:
+- status == 200
+- body.token == "{{ token }}"
+- time < 5000

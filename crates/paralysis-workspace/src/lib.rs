@@ -440,7 +440,7 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(DIR_NAME);
         let workspace = Workspace::load(&dir).unwrap();
         assert!(workspace.problems.is_empty(), "{:?}", workspace.problems);
-        assert_eq!(ids(&workspace.tree), ["basics", "auth", "debugging", "health"]);
-        assert_eq!(check(&workspace.tree), 16);
+        assert_eq!(ids(&workspace.tree), ["basics", "auth", "chaining", "scripts", "debugging", "imported", "health"]);
+        assert_eq!(check(&workspace.tree), 24);
     }
 }

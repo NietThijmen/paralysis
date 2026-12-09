@@ -1,0 +1,9 @@
+name: Echo the query
+method: GET
+url: '{{ imported_url }}/get'
+query:
+- name: page
+  value: '1'
+- name: sort
+  value: asc
+  enabled: false

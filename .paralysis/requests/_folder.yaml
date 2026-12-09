@@ -1,4 +1,7 @@
 order:
   - basics
   - auth
+  - chaining
+  - scripts
   - debugging
+  - imported

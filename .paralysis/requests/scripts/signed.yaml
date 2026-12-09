@@ -1,0 +1,10 @@
+name: Signed with a pre-request script
+method: GET
+url: /headers
+scripts:
+  pre: !file scripts/sign.rhai
+  post: |
+    let sent = response.json.headers;
+    test("signature arrived", sent.contains("X-Signature"));
+    test("fast enough", response.time < 5000, `${response.time} ms`);
+    log(`signature ${sent["X-Signature"]}`);

@@ -1,7 +1,7 @@
 //! File management from the sidebar and palettes, the file watcher, autosave, and
 //! the overlays (palette, diff) of the main window.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -10,7 +10,7 @@ use paralysis_workspace::ops::split_id;
 use paralysis_workspace::TreeNode;
 
 use super::Workspace;
-use crate::actions::{CloseOverlay, FocusFilter, JumpToRequest, NewFolder, NewRequest, ToggleAutosave};
+use crate::actions::{CloseOverlay, CommandPalette, FocusFilter, JumpToRequest, NewFolder, NewRequest, ToggleAutosave};
 use crate::diff_view::{self, Diff};
 use crate::palette::{Palette, PaletteEvent, PaletteItem};
 use crate::sidebar::SidebarCommand;
@@ -25,6 +25,7 @@ pub(super) enum Purpose {
     Rename { id: String },
     Delete { id: String },
     Import { folder: String },
+    Command(Vec<Box<dyn gpui::Action>>),
 }
 
 pub(super) struct OpenPalette {
@@ -71,6 +72,13 @@ impl Workspace {
         let Some(open) = self.palette.as_ref() else { return };
         let result = match (event, &open.purpose) {
             (PaletteEvent::Dismissed, _) => Ok(()),
+            (PaletteEvent::Picked(ix), Purpose::Command(actions)) => {
+                let action = actions[*ix].boxed_clone();
+                self.dismiss_overlays(window, cx);
+                window.focus(&self.focus_handle);
+                window.dispatch_action(action, cx);
+                return;
+            }
             (PaletteEvent::Picked(ix), Purpose::Jump(ids)) => {
                 let id = ids[*ix].clone();
                 self.dismiss_overlays(window, cx);
@@ -118,6 +126,26 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    pub(super) fn command_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = crate::actions::commands();
+        let items = commands.iter().map(|(label, keys, _)| PaletteItem::new(label.to_string()).hint(keys.to_string())).collect();
+        let actions = commands.into_iter().map(|(_, _, action)| action).collect();
+        self.open_palette(Purpose::Command(actions), |cx| Palette::list("Commands", "Type a command", items, cx), window, cx);
+    }
+
+    pub(super) fn set_theme(&mut self, theme: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.theme = theme.map(str::to_string);
+        self.save_state();
+        self.apply_theme(window, cx);
+    }
+
+    /// Use the theme `state.yaml` asks for, or the system's appearance.
+    pub(super) fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let theme = crate::theme::Theme::choose(self.state.theme.as_deref(), window.appearance());
+        cx.set_global(theme);
+        cx.refresh_windows();
     }
 
     pub(super) fn jump_to_request(&mut self, _: &JumpToRequest, window: &mut Window, cx: &mut Context<Self>) {
@@ -330,6 +358,46 @@ impl Workspace {
         let problems = project.problems.iter().map(|problem| problem.to_string().into()).collect();
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_tree(tree, problems, cx));
         self.refresh_info(cx);
+        self.refresh_git(cx);
+    }
+
+    /// Read the git status of the request files off the UI thread and show it. The
+    /// first time a repository is found, start following its index and HEAD.
+    pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.project.as_ref().map(|p| p.dir.clone()) else { return };
+        self.git_refresh = Some(cx.spawn(async move |this, cx| {
+            let status = cx.background_spawn(async move { paralysis_git::status(&dir) }).await;
+            this.update(cx, |this, cx| {
+                let status = status.unwrap_or_else(|err| {
+                    eprintln!("paralysis: git status: {err}");
+                    None
+                });
+                if this.git_watcher.is_none() {
+                    if let Some(git_dir) = status.as_ref().map(|s| s.git_dir.clone()) {
+                        this.watch_git(&git_dir, cx);
+                    }
+                }
+                this.sidebar.update(cx, |sidebar, cx| sidebar.set_git(status, cx));
+            })
+            .ok();
+        }));
+    }
+
+    fn watch_git(&mut self, git_dir: &Path, cx: &mut Context<Self>) {
+        let (watcher, mut changes) = match watcher::watch_git(git_dir) {
+            Ok(watching) => watching,
+            Err(err) => {
+                eprintln!("paralysis: not watching git: {err}");
+                return;
+            }
+        };
+        self.git_watcher = Some((watcher, cx.spawn(async move |this, cx| {
+            while changes.next().await.is_some() {
+                if this.update(cx, |this, cx| this.refresh_git(cx)).is_err() {
+                    break;
+                }
+            }
+        })));
     }
 
     /// Show a short message at the bottom of the window for a few seconds.
@@ -352,6 +420,8 @@ impl Workspace {
     pub(super) fn start_watching(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.watcher = None;
         self.watch_task = None;
+        self.git_watcher = None;
+        self.refresh_git(cx);
         let Some(project) = self.project.as_ref() else { return };
         let (watcher, mut changes) = match watcher::watch(&project.dir) {
             Ok(watching) => watching,
@@ -387,6 +457,7 @@ impl Workspace {
         let problems = project.problems.iter().map(|problem| problem.to_string().into()).collect();
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_workspace(tree, environments, environment, problems, cx));
+        self.refresh_git(cx);
 
         // The open request: show the new version, or ask when there are edits.
         let editor = self.editor.read(cx);

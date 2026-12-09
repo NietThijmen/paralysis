@@ -6,6 +6,7 @@ description = "GPUI front end for Paralysis"
 
 [dependencies]
 gpui.workspace = true
+paralysis-git.workspace = true
 paralysis-history.workspace = true
 paralysis-http.workspace = true
 paralysis-import.workspace = true

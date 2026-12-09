@@ -17,6 +17,10 @@ actions!(
         CopyAsCurl,
         CopyAsCurlRaw,
         ImportDocument,
+        CommandPalette,
+        ThemeDark,
+        ThemeLight,
+        ThemeSystem,
     ]
 );
 
@@ -39,6 +43,7 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("secondary-f", FocusFilter, Some(WORKSPACE_CONTEXT)),
         KeyBinding::new("escape", CloseOverlay, Some(WORKSPACE_CONTEXT)),
         KeyBinding::new("secondary-shift-c", CopyAsCurl, Some(WORKSPACE_CONTEXT)),
+        KeyBinding::new("secondary-shift-p", CommandPalette, Some(WORKSPACE_CONTEXT)),
     ]);
 
     cx.set_menus(vec![
@@ -72,7 +77,39 @@ pub(crate) fn init(cx: &mut App) {
                 MenuItem::action("Jump to Request…", JumpToRequest),
                 MenuItem::action("Filter Requests", FocusFilter),
                 MenuItem::action("Switch Environment…", SwitchEnvironment),
+                MenuItem::separator(),
+                MenuItem::action("Command Palette…", CommandPalette),
+            ],
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Dark Theme", ThemeDark),
+                MenuItem::action("Light Theme", ThemeLight),
+                MenuItem::action("Follow System Theme", ThemeSystem),
             ],
         },
     ]);
+}
+
+/// Every command, for the command palette: label, shortcut and the action.
+pub(crate) fn commands() -> Vec<(&'static str, &'static str, Box<dyn gpui::Action>)> {
+    vec![
+        ("Send request", "⌘↩", Box::new(SendRequest)),
+        ("Cancel request", "⌘.", Box::new(CancelRequest)),
+        ("Save request", "⌘S", Box::new(SaveRequest)),
+        ("New request", "⌘N", Box::new(NewRequest)),
+        ("New folder", "⇧⌘N", Box::new(NewFolder)),
+        ("Jump to request", "⌘P", Box::new(JumpToRequest)),
+        ("Switch environment", "⌘E", Box::new(SwitchEnvironment)),
+        ("Filter requests", "⌘F", Box::new(FocusFilter)),
+        ("Toggle autosave", "", Box::new(ToggleAutosave)),
+        ("Copy as curl", "⇧⌘C", Box::new(CopyAsCurl)),
+        ("Copy as curl with {{ variables }}", "", Box::new(CopyAsCurlRaw)),
+        ("Import OpenAPI or Insomnia…", "", Box::new(ImportDocument)),
+        ("Theme: dark", "", Box::new(ThemeDark)),
+        ("Theme: light", "", Box::new(ThemeLight)),
+        ("Theme: follow the system", "", Box::new(ThemeSystem)),
+        ("Quit", "⌘Q", Box::new(Quit)),
+    ]
 }

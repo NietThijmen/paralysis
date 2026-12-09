@@ -1,0 +1,11 @@
+name: Echo a JSON body
+method: POST
+url: '{{ imported_url }}/post'
+body:
+  type: json
+  content: |-
+    {
+      "item": "coffee",
+      "quantity": 2,
+      "rush": true
+    }

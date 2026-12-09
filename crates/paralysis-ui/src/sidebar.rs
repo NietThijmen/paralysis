@@ -94,6 +94,8 @@ pub struct Sidebar {
     unset_secrets: usize,
     filter: Entity<TextInput>,
     context_menu: Option<ContextMenu>,
+    /// Git marks of request files, when the workspace is in a repository.
+    git: Option<paralysis_git::GitStatus>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -126,6 +128,7 @@ impl Sidebar {
             unset_secrets: 0,
             filter,
             context_menu: None,
+            git: None,
             _subscriptions: subscriptions,
         }
     }
@@ -146,6 +149,13 @@ impl Sidebar {
 
     /// A reloaded tree, after a change on disk or a file operation. The selection is
     /// kept while its id exists.
+    pub fn set_git(&mut self, git: Option<paralysis_git::GitStatus>, cx: &mut Context<Self>) {
+        if self.git != git {
+            self.git = git;
+            cx.notify();
+        }
+    }
+
     pub fn set_tree(&mut self, tree: Vec<TreeNode>, problems: Vec<SharedString>, cx: &mut Context<Self>) {
         self.tree = tree;
         self.problems = problems;
@@ -432,6 +442,22 @@ impl Render for Sidebar {
         let query = self.filter.read(cx).text().to_string();
         let filtering = !query.trim().is_empty();
         let (drop_bg, root_drop_bg) = (theme.surface_selected, theme.surface_hover);
+        let git_badge = |mark: Option<paralysis_git::Mark>| {
+            mark.map(|mark| {
+                let color = match mark {
+                    paralysis_git::Mark::Conflicted => theme.error,
+                    paralysis_git::Mark::Modified => theme.warning,
+                    paralysis_git::Mark::Added | paralysis_git::Mark::Untracked => theme.status_success,
+                };
+                div()
+                    .flex_none()
+                    .w(px(12.))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(color)
+                    .child(mark.letter())
+            })
+        };
 
         let rows = self
             .visible_rows(&query)
@@ -475,7 +501,8 @@ impl Render for Sidebar {
                                 }))
                             }))
                             .child(if expanded { "▾" } else { "▸" })
-                            .child(name.to_string())
+                            .child(div().flex_1().min_w_0().truncate().child(name.to_string()))
+                            .children(git_badge(self.git.as_ref().and_then(|git| git.folder_mark(&id))))
                             .into_any_element()
                     }
                     Row::Request { item, depth, detail } => {
@@ -508,6 +535,7 @@ impl Render for Sidebar {
                             .when(edited, |row| {
                                 row.child(div().flex_none().text_color(theme.warning).child("●"))
                             })
+                            .children(git_badge(self.git.as_ref().and_then(|git| git.marks.get(&item.id).copied())))
                             .into_any_element()
                     }
                     Row::Invalid { id, name, file, error, conflicted, depth } => {

@@ -44,6 +44,9 @@ pub struct Workspace {
     state: State,
     /// `local/cookies.yaml`.
     cookies: CookieJar,
+    /// The pending git status read, and the watcher of the repository's index and HEAD.
+    git_refresh: Option<gpui::Task<()>>,
+    git_watcher: Option<(crate::watcher::Watcher, gpui::Task<()>)>,
     /// Why loading or creating the workspace failed, shown on the empty screen.
     load_error: Option<SharedString>,
     sidebar: Entity<Sidebar>,
@@ -69,6 +72,11 @@ impl Workspace {
         let response = cx.new(ResponseView::new);
 
         let subscriptions = vec![
+            cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
+                if this.state.theme.is_none() {
+                    this.apply_theme(window, cx);
+                }
+            }),
             cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
                 SidebarEvent::RequestSelected(item) => this.open_request((**item).clone(), window, cx),
                 SidebarEvent::InvalidSelected { id, file, error, conflicted } => {
@@ -114,6 +122,8 @@ impl Workspace {
             project: None,
             state: State::default(),
             cookies: CookieJar::default(),
+            git_refresh: None,
+            git_watcher: None,
             load_error: None,
             sidebar,
             editor,
@@ -160,6 +170,7 @@ impl Workspace {
                 CookieJar::default()
             });
         }
+        self.apply_theme(window, cx);
         let state = &self.state;
         let (tree, environments, environment, problems) = match project.as_mut() {
             Some(project) => (
@@ -525,6 +536,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::copy_as_curl))
             .on_action(cx.listener(Self::copy_as_curl_raw))
             .on_action(cx.listener(Self::import_document))
+            .on_action(cx.listener(Self::command_palette))
+            .on_action(cx.listener(|this, _: &crate::actions::ThemeDark, window, cx| this.set_theme(Some("dark"), window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::ThemeLight, window, cx| this.set_theme(Some("light"), window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::ThemeSystem, window, cx| this.set_theme(None, window, cx)))
             .relative()
             .flex()
             .child(

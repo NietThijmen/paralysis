@@ -1,0 +1,7 @@
+name: Runtime variable from a script
+method: GET
+url: /uuid
+scripts:
+  post: |
+    vars.set("last_uuid", response.json.uuid);
+    test("is a uuid", response.json.uuid.len() == 36);

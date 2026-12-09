@@ -1,2 +1,3 @@
+name: Unresolved variable (fails on purpose)
 method: GET
 url: /anything/{{ user_id }}

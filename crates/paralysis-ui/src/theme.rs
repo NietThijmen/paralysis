@@ -107,6 +107,68 @@ impl Theme {
         }
     }
 
+    pub fn light() -> Self {
+        Self {
+            background: rgb(0xffffff).into(),
+            surface: rgb(0xf4f5f7).into(),
+            surface_hover: rgb(0xe8eaee).into(),
+            surface_selected: rgb(0xd4e2fc).into(),
+            border: rgb(0xdcdfe4).into(),
+            text: rgb(0x1f2329).into(),
+            text_muted: rgb(0x60656e).into(),
+            text_placeholder: rgb(0x9a9fa8).into(),
+            input_background: rgb(0xffffff).into(),
+            selection: rgba(0x3574f040).into(),
+            cursor: rgb(0x1f2329).into(),
+            accent: rgb(0x3574f0).into(),
+            accent_hover: rgb(0x2a63d4).into(),
+            error: rgb(0xc93c3c).into(),
+            warning: rgb(0xb7790f).into(),
+            font_mono: if cfg!(target_os = "macos") { "Menlo" } else { "monospace" }.into(),
+            accent_text: rgb(0xffffff).into(),
+
+            method_get: rgb(0x2e8a35).into(),
+            method_post: rgb(0xb7790f).into(),
+            method_put: rgb(0x1f6fb8).into(),
+            method_patch: rgb(0x8a4fc2).into(),
+            method_delete: rgb(0xc93c3c).into(),
+            method_other: rgb(0x60656e).into(),
+
+            status_success: rgb(0x2e8a35).into(),
+            status_redirect: rgb(0x1f6fb8).into(),
+            status_client_error: rgb(0xb7790f).into(),
+            status_server_error: rgb(0xc93c3c).into(),
+
+            phase_dns: rgb(0x1f8f8f).into(),
+            phase_connect: rgb(0xd09020).into(),
+            phase_tls: rgb(0x8a4fc2).into(),
+            phase_waiting: rgb(0x2e8a35).into(),
+            phase_download: rgb(0x3574f0).into(),
+
+            syntax_key: rgb(0x1f5fb0).into(),
+            syntax_string: rgb(0x2b7a2b).into(),
+            syntax_number: rgb(0xa8600a).into(),
+            syntax_keyword: rgb(0x8a3fc2).into(),
+            syntax_punctuation: rgb(0x70757e).into(),
+            syntax_comment: rgb(0x8a8f98).into(),
+            syntax_variable: rgb(0x0f8585).into(),
+            syntax_variable_error: rgb(0xc93c3c).into(),
+        }
+    }
+
+    /// The theme for a `state.yaml` `theme:` value: `dark`, `light`, or anything else
+    /// to follow the system's appearance.
+    pub fn choose(setting: Option<&str>, appearance: gpui::WindowAppearance) -> Self {
+        match setting {
+            Some("light") => Self::light(),
+            Some("dark") => Self::dark(),
+            _ => match appearance {
+                gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight => Self::light(),
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark => Self::dark(),
+            },
+        }
+    }
+
     pub fn get(cx: &App) -> &Self {
         cx.global::<Self>()
     }

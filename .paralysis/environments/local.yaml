@@ -1,2 +1,5 @@
 variables:
   base_url: https://httpbingo.org
+  username: demo
+  password: hunter2
+  imported_url: https://httpbingo.org

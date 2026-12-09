@@ -1,0 +1,7 @@
+# Same host, so the demo works; a real staging URL goes here.
+variables:
+  base_url: https://httpbingo.org
+  username: demo
+  # Set it with the badge in the sidebar; it goes to local/secrets.yaml.
+  password: !secret
+  imported_url: https://httpbingo.org

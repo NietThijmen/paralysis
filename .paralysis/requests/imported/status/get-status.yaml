@@ -1,0 +1,5 @@
+name: Respond with a status code
+method: GET
+url: '{{ imported_url }}/status/{{ code }}'
+variables:
+  code: '418'
