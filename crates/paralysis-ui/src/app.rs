@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use gpui::{
@@ -6,13 +7,14 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use paralysis_history::{Entry, History, Outcome};
+use paralysis_resolve::{Context as Resolve, PendingAuth, StoredResponses};
+use paralysis_workspace::State;
 use tokio::task::AbortHandle;
 
 use crate::actions::{
     CancelRequest, JumpToRequest, NewRequest, SaveRequest, SendRequest, SwitchEnvironment, WORKSPACE_CONTEXT,
 };
 use crate::exchange;
-use crate::model;
 use crate::request_editor::{EditorEvent, RequestEditor};
 use crate::response_view::{ResponseState, ResponseView};
 use crate::runtime::Network;
@@ -33,9 +35,10 @@ pub struct Workspace {
     focus_handle: FocusHandle,
     /// Where Paralysis was started; `.paralysis/` is searched from here upwards.
     start_dir: PathBuf,
-    /// The loaded workspace, without its tree (the sidebar owns that). `None` when no
-    /// `.paralysis/` folder was found.
+    /// The loaded workspace. `None` when no `.paralysis/` folder was found.
     project: Option<paralysis_workspace::Workspace>,
+    /// `local/state.yaml`: runtime values, cached tokens, the selected environment.
+    state: State,
     /// Why loading or creating the workspace failed, shown on the empty screen.
     load_error: Option<SharedString>,
     sidebar: Entity<Sidebar>,
@@ -77,6 +80,7 @@ impl Workspace {
             focus_handle,
             start_dir,
             project: None,
+            state: State::default(),
             load_error: None,
             sidebar,
             editor,
@@ -104,11 +108,25 @@ impl Workspace {
             }
         };
 
+        self.state = State::default();
+        if let Some(project) = &project {
+            let (state, problem) = State::load(&project.dir);
+            if let Some(problem) = problem {
+                eprintln!("paralysis: {problem}");
+            }
+            self.state = state;
+        }
+        let state = &self.state;
         let (tree, environments, environment, problems) = match project.as_mut() {
             Some(project) => (
-                std::mem::take(&mut project.tree),
+                project.tree.clone(),
                 project.environments.iter().map(|env| env.name.clone()).collect(),
-                project.default_environment().map(|env| env.name.clone()),
+                state
+                    .environment
+                    .as_deref()
+                    .and_then(|name| project.environment(name))
+                    .or_else(|| project.default_environment())
+                    .map(|env| env.name.clone()),
                 project.problems.iter().map(|problem| problem.to_string().into()).collect(),
             ),
             None => Default::default(),
@@ -143,13 +161,26 @@ impl Workspace {
         self.cancel_in_flight(cx);
 
         let id: SharedString = item.id.clone().into();
-        let defaults = self.project.as_ref().map(|p| p.config.defaults.clone()).unwrap_or_default();
-        let request = match model::to_http(&item, &defaults) {
-            Ok(request) => request,
-            Err(message) => {
-                self.set_response(&id, ResponseState::Failed { message: message.into(), elapsed: Default::default() }, cx);
+        let Some(project) = self.project.as_ref() else { return };
+        let environment = self.sidebar.read(cx).environment().map(str::to_string);
+        let history = History::new(&project.dir);
+        let ctx = Resolve {
+            environment: environment.as_deref(),
+            runtime: self.state.runtime(environment.as_deref()),
+            responses: Some(Arc::new(StoredResponses(history.clone()))),
+            ..Resolve::new(project, &item)
+        };
+        let prepared = match paralysis_resolve::prepare(&ctx) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                let state = ResponseState::Failed { message: err.to_string().into(), elapsed: Default::default() };
+                self.set_response(&id, state, cx);
                 return;
             }
+        };
+        let cached = match &prepared.auth {
+            PendingAuth::OAuth2(plan) => self.state.tokens.get(&plan.cache_key()).cloned(),
+            _ => None,
         };
 
         let started = Instant::now();
@@ -157,27 +188,26 @@ impl Workspace {
         self.set_response(&id, ResponseState::Sending { started }, cx);
         self.editor.update(cx, |editor, cx| editor.set_sending(true, cx));
 
-        let history = self.project.as_ref().map(|project| History::new(&project.dir));
-        let environment = self.sidebar.read(cx).environment().map(str::to_string);
         let network = Network::get(cx);
         let client = network.client();
         let request_id = item.id.clone();
         // Send, record in history and prepare the body for display, all off the UI
         // thread. A history that cannot be written does not cost the response.
         let handle = network.spawn(async move {
-            let outcome = match client.send(&request).await {
+            let executed = paralysis_resolve::execute(&client, &prepared, cached).await;
+            let outcome = match executed.result {
                 Ok(response) => Outcome::Response { response, body_truncated: false },
-                Err(err) => Outcome::Failed { message: err.to_string(), elapsed: started.elapsed() },
+                Err(message) => Outcome::Failed { message, elapsed: started.elapsed() },
             };
-            let entry = Entry { sent_at, environment, request, outcome };
-            let recorded = history.and_then(|history| match history.record(&request_id, &entry) {
+            let entry = Entry { sent_at, environment, request: executed.masked, outcome };
+            let recorded = match history.record(&request_id, &entry) {
                 Ok(summary) => Some(summary),
                 Err(err) => {
                     eprintln!("paralysis: could not record history for {request_id}: {err}");
                     None
                 }
-            });
-            (exchange::prepare(entry), recorded)
+            };
+            (exchange::prepare(entry), recorded, executed.new_token)
         });
         let abort = handle.abort_handle();
 
@@ -194,9 +224,15 @@ impl Workspace {
                 }
                 this.in_flight = None;
                 match result {
-                    Ok((state, recorded)) => this.response.update(cx, |response, cx| {
-                        response.finish(task_id.clone(), state, sent_at, recorded, cx)
-                    }),
+                    Ok((state, recorded, new_token)) => {
+                        if let Some((key, token)) = new_token {
+                            this.state.tokens.insert(key, token);
+                            this.save_state();
+                        }
+                        this.response.update(cx, |response, cx| {
+                            response.finish(task_id.clone(), state, sent_at, recorded, cx)
+                        })
+                    }
                     Err(join) => {
                         let state = if join.is_cancelled() {
                             ResponseState::Cancelled
@@ -213,6 +249,14 @@ impl Workspace {
         });
 
         self.in_flight = Some(InFlight { generation, request_id: id, abort, _task: task });
+    }
+
+    fn save_state(&self) {
+        if let Some(project) = &self.project {
+            if let Err(err) = self.state.save(&project.dir) {
+                eprintln!("paralysis: {err}");
+            }
+        }
     }
 
     fn cancel_request(&mut self, _: &CancelRequest, _: &mut Window, cx: &mut Context<Self>) {
@@ -235,8 +279,7 @@ impl Workspace {
         let Some(project) = self.project.as_mut() else { return };
         let editor = self.editor.read(cx);
         let Some(draft) = editor.request().cloned().filter(|_| editor.is_dirty()) else { return };
-        // `save_request` updates the project's tree; it is empty here (the sidebar
-        // holds the tree), so the sidebar is updated separately.
+        // `save_request` updates the project's tree; the sidebar has its own copy.
         match project.save_request(&draft) {
             Ok(saved) => {
                 self.sidebar.update(cx, |sidebar, cx| sidebar.update_request(&saved, cx));

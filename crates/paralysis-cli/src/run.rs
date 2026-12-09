@@ -4,11 +4,14 @@ use std::io::{IsTerminal, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use clap::{Args, ValueEnum};
+use paralysis_history::{Entry, History};
 use paralysis_http::{Body, HttpClient, HttpRequest, HttpResponse, Timing};
-use paralysis_workspace::{TreeNode, Workspace};
+use paralysis_resolve::{execute, prepare, Context, Executed, PendingAuth, StoredResponses};
+use paralysis_workspace::{State, TreeNode, Workspace};
 
 use crate::output::{self, out, Style};
 use crate::{targets, EXIT_REQUEST_FAILED};
@@ -54,6 +57,10 @@ pub struct RunArgs {
     /// Accept invalid TLS certificates.
     #[arg(short = 'k', long)]
     insecure: bool,
+
+    /// Resolve variables with this environment instead of the selected or default one.
+    #[arg(short, long, value_name = "NAME")]
+    env: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -86,32 +93,121 @@ pub fn run(workspace: &Workspace, args: &RunArgs) -> Result<ExitCode, String> {
         return Err(format!("--timeout must be zero or more seconds, not {}", args.timeout));
     }
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| format!("cannot start the async runtime: {err}"))?;
-    let client = HttpClient::new().map_err(|err| format!("cannot set up the HTTP client: {err}"))?;
-    let send = |request: &HttpRequest| runtime.block_on(client.send(request));
+    let mut session = Session::new(workspace, args)?;
+    let code = if batch { run_batch(&mut session, &nodes) } else { run_one(&mut session, nodes[0])? };
+    session.save_state();
+    Ok(code)
+}
 
-    if batch {
-        Ok(run_batch(workspace, args, &nodes, send))
-    } else {
-        run_one(workspace, args, nodes[0], send)
+/// What one run of the CLI shares between requests: the environment, runtime values
+/// and cached tokens from `local/state.yaml`, history, and the HTTP client.
+pub(crate) struct Session<'a> {
+    workspace: &'a Workspace,
+    args: &'a RunArgs,
+    environment: Option<String>,
+    state: State,
+    state_changed: bool,
+    history: History,
+    client: HttpClient,
+    runtime: tokio::runtime::Runtime,
+}
+
+/// A request that was sent.
+struct Sent {
+    executed: Executed,
+    elapsed: Duration,
+}
+
+impl<'a> Session<'a> {
+    fn new(workspace: &'a Workspace, args: &'a RunArgs) -> Result<Self, String> {
+        let (state, problem) = State::load(&workspace.dir);
+        if let Some(problem) = problem {
+            eprintln!("paralysis: warning: {problem}");
+        }
+        let environment = environment(workspace, &state, args.env.as_deref())?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| format!("cannot start the async runtime: {err}"))?;
+        let client = HttpClient::new().map_err(|err| format!("cannot set up the HTTP client: {err}"))?;
+        let history = History::new(&workspace.dir);
+        Ok(Self { workspace, args, environment, state, state_changed: false, history, client, runtime })
+    }
+
+    /// Prepare and send the request in `node`.
+    fn send(&mut self, node: &TreeNode) -> Result<Sent, String> {
+        let request = match node {
+            TreeNode::Request(request) => request,
+            TreeNode::Invalid { file, error, .. } => return Err(format!("{}: {error}", file.display())),
+            TreeNode::Folder { .. } => unreachable!("only leaves are sent"),
+        };
+        let env = self.environment.as_deref();
+        let ctx = Context {
+            environment: env,
+            runtime: self.state.runtime(env),
+            responses: Some(Arc::new(StoredResponses(self.history.clone()))),
+            ..Context::new(self.workspace, request)
+        };
+        let mut prepared = prepare(&ctx).map_err(|err| err.to_string())?;
+        let args = self.args;
+        prepared.http.options.timeout = (args.timeout > 0.0).then(|| Duration::from_secs_f64(args.timeout));
+        if args.no_follow {
+            prepared.http.options.follow_redirects = false;
+        }
+        if args.insecure {
+            prepared.http.options.verify_tls = false;
+        }
+
+        let cached = match &prepared.auth {
+            PendingAuth::OAuth2(plan) => self.state.tokens.get(&plan.cache_key()).cloned(),
+            _ => None,
+        };
+        let sent_at = SystemTime::now();
+        let started = Instant::now();
+        let executed = self.runtime.block_on(execute(&self.client, &prepared, cached));
+        let elapsed = started.elapsed();
+        if let Some((key, token)) = &executed.new_token {
+            self.state.tokens.insert(key.clone(), token.clone());
+            self.state_changed = true;
+        }
+        self.record(&request.id, sent_at, &executed, elapsed);
+        Ok(Sent { executed, elapsed })
+    }
+
+    /// History is a convenience: failing to write it never fails the run.
+    fn record(&self, id: &str, sent_at: SystemTime, executed: &Executed, elapsed: Duration) {
+        let request = executed.masked.clone();
+        let entry = match &executed.result {
+            Ok(response) => Entry::response(sent_at, self.environment.clone(), request, response.clone()),
+            Err(message) => Entry::failed(sent_at, self.environment.clone(), request, message.clone(), elapsed),
+        };
+        if let Err(err) = self.history.record(id, &entry) {
+            eprintln!("paralysis: warning: could not record history for {id}: {err}");
+        }
+    }
+
+    fn save_state(&self) {
+        if self.state_changed {
+            if let Err(err) = self.state.save(&self.workspace.dir) {
+                eprintln!("paralysis: warning: {err}");
+            }
+        }
     }
 }
 
-/// The request ready to send, or why it cannot be.
-fn prepare(workspace: &Workspace, node: &TreeNode, args: &RunArgs) -> Result<HttpRequest, String> {
-    let request = match node {
-        TreeNode::Request(request) => request,
-        TreeNode::Invalid { file, error, .. } => return Err(format!("{}: {error}", file.display())),
-        TreeNode::Folder { .. } => unreachable!("only leaves are sent"),
-    };
-    let mut http = paralysis_resolve::to_http(request, &workspace.config.defaults)?;
-    http.options.timeout = (args.timeout > 0.0).then(|| Duration::from_secs_f64(args.timeout));
-    http.options.follow_redirects = !args.no_follow;
-    http.options.verify_tls = !args.insecure;
-    Ok(http)
+/// `--env`, else the environment selected in the app, else the default.
+fn environment(workspace: &Workspace, state: &State, flag: Option<&str>) -> Result<Option<String>, String> {
+    if let Some(name) = flag {
+        return match workspace.environment(name) {
+            Some(env) => Ok(Some(env.name.clone())),
+            None => {
+                let known: Vec<&str> = workspace.environments.iter().map(|env| env.name.as_str()).collect();
+                Err(format!("no environment `{name}`; known: {}", if known.is_empty() { "none".into() } else { known.join(", ") }))
+            }
+        };
+    }
+    let selected = state.environment.as_deref().and_then(|name| workspace.environment(name));
+    Ok(selected.or_else(|| workspace.default_environment()).map(|env| env.name.clone()))
 }
 
 fn method_of(node: &TreeNode) -> &str {
@@ -121,32 +217,29 @@ fn method_of(node: &TreeNode) -> &str {
     }
 }
 
-/// Sends one request and waits for the whole response.
-trait Sender: Fn(&HttpRequest) -> Result<HttpResponse, paralysis_http::Error> {}
-impl<F: Fn(&HttpRequest) -> Result<HttpResponse, paralysis_http::Error>> Sender for F {}
-
-fn run_one(workspace: &Workspace, args: &RunArgs, node: &TreeNode, send: impl Sender) -> Result<ExitCode, String> {
+fn run_one(session: &mut Session, node: &TreeNode) -> Result<ExitCode, String> {
+    let args = session.args;
     let err = Style::stderr();
-    let request = match prepare(workspace, node, args) {
-        Ok(request) => request,
+    let Sent { executed, elapsed } = match session.send(node) {
+        Ok(sent) => sent,
         Err(message) => {
             eprintln!("paralysis: {}: {message}", node.id());
             return Ok(ExitCode::from(EXIT_REQUEST_FAILED));
         }
     };
-    let started = Instant::now();
-    let response = match send(&request) {
+    let request = &executed.masked;
+    let response = match &executed.result {
         Ok(response) => response,
         Err(error) => {
             if args.verbose {
-                print_request(&request, &request.url, err);
+                print_request(request, &request.url, err);
             }
             eprintln!(
                 "paralysis: {}: {} {} failed after {}: {error}",
                 node.id(),
                 request.method,
                 request.url,
-                output::duration(started.elapsed())
+                output::duration(elapsed)
             );
             return Ok(ExitCode::from(EXIT_REQUEST_FAILED));
         }
@@ -154,15 +247,15 @@ fn run_one(workspace: &Workspace, args: &RunArgs, node: &TreeNode, send: impl Se
 
     if args.verbose {
         let sent_url = response.redirects.first().map_or(&response.url, |hop| &hop.url);
-        print_request(&request, sent_url, err);
-        print_exchange(&response, err);
+        print_request(request, sent_url, err);
+        print_exchange(response, err);
     }
     if !args.quiet {
-        eprintln!("{}", summary(&response, err));
+        eprintln!("{}", summary(response, err));
     }
 
     let mut stdout = std::io::stdout().lock();
-    let written = write_response(&mut stdout, &response, args).map_err(|err| {
+    let written = write_response(&mut stdout, response, args).map_err(|err| {
         output::exit_if_closed(&err);
         format!("cannot write the response: {err}")
     })?;
@@ -305,7 +398,8 @@ fn write_response(out: &mut impl Write, response: &HttpResponse, args: &RunArgs)
     Ok(None)
 }
 
-fn run_batch(workspace: &Workspace, args: &RunArgs, nodes: &[&TreeNode], send: impl Sender) -> ExitCode {
+fn run_batch(session: &mut Session, nodes: &[&TreeNode]) -> ExitCode {
+    let args = session.args;
     let out = Style::stdout();
     let width = nodes.iter().map(|node| node.id().len()).max().unwrap_or(0);
     let started = Instant::now();
@@ -314,7 +408,7 @@ fn run_batch(workspace: &Workspace, args: &RunArgs, nodes: &[&TreeNode], send: i
     for node in nodes {
         let method = out.method(method_of(node));
         let id = format!("{:<width$}", node.id());
-        let result = prepare(workspace, node, args).and_then(|request| send(&request).map_err(|err| err.to_string()));
+        let result = session.send(node).and_then(|sent| sent.executed.result);
         match result {
             Ok(response) => {
                 let failed = args.fail && response.status >= 400;

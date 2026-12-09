@@ -1,146 +1,460 @@
 //! The bridge from workspace requests to what the HTTP layer sends.
 //!
-//! The request types come from `paralysis-workspace`. Turning one into an
-//! [`HttpRequest`] here is a stand-in for variable resolution: it joins relative URLs
-//! to `defaults.base_url`, adds default headers and auth, and refuses `{{ variables }}`
-//! rather than sending them. The GUI and the CLI both go through [`to_http`], so a
-//! request is sent the same way from either.
+//! [`prepare`] turns a request into an [`HttpRequest`]: it merges folder headers and
+//! auth (root to leaf), resolves every `{{ variable }}`, joins relative URLs to
+//! `defaults.base_url`, applies options over the workspace defaults and encodes the
+//! body. [`execute`] then sends it, doing the round trips some auth kinds need (an
+//! OAuth 2 token fetch, a Digest challenge). The GUI and the CLI both go through
+//! these, so a request is sent the same way from either.
+
+pub mod auth;
+mod body;
+
+use std::fmt;
+use std::sync::Arc;
 
 use base64::Engine;
-use paralysis_http::{Body, HttpRequest};
-use paralysis_workspace::{AuthKind, BodyKind, Defaults, KeyValue, Request};
+use indexmap::IndexMap;
+use paralysis_history::{History, Outcome};
+use paralysis_http::{Body, HttpClient, HttpRequest, HttpResponse, RequestOptions};
+use paralysis_vars::{Responses, Scope, StoredResponse, VarError};
+use paralysis_workspace::{ApiKeyIn, Auth, AuthKind, CachedToken, KeyValue, Request, Workspace};
 
-/// Build the request to send. Relative URLs are joined to `defaults.base_url`, and
-/// default headers are added unless the request sets the same one.
-pub fn to_http(item: &Request, defaults: &Defaults) -> Result<HttpRequest, String> {
-    let url = item.url.trim();
-    if url.is_empty() {
-        return Err("The URL is empty".into());
+pub use auth::{DigestCredentials, OAuthPlan};
+pub use body::guess_type;
+
+/// Shown in place of secret values in history and logs.
+pub const MASK: &str = "•••";
+
+/// Why a request cannot be prepared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrepareError {
+    /// A variable in `field` could not be resolved.
+    Var { field: String, error: VarError },
+    Invalid(String),
+}
+
+impl PrepareError {
+    pub(crate) fn var(field: &str, error: VarError) -> Self {
+        PrepareError::Var { field: field.to_string(), error }
     }
-    let url = match resolve_url(defaults.base_url.as_deref(), url) {
-        Some(url) => url,
-        None => return Err("The URL is relative, but config.yaml has no defaults.base_url".into()),
-    };
-    let mut request = HttpRequest::new(item.method.as_str(), url);
 
-    let enabled = |rows: &[KeyValue]| -> Vec<(String, String)> {
-        rows.iter()
-            .filter(|row| row.enabled && !row.name.trim().is_empty())
-            .map(|row| (row.name.trim().to_string(), row.value.clone()))
-            .collect()
-    };
-    request.query = enabled(&item.query);
-    request.headers = enabled(&item.headers);
-    for (name, value) in enabled(&defaults.headers) {
-        if !request.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
-            request.headers.push((name, value));
+    /// The request whose stored response is missing, for "send it first?".
+    pub fn needs_response(&self) -> Option<&str> {
+        match self {
+            PrepareError::Var { error: VarError::NeedsResponse { request }, .. } => Some(request),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PrepareError::Var { field, error } => write!(f, "{error} (in {field})"),
+            PrepareError::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for PrepareError {}
+
+/// Everything a request is resolved against.
+#[derive(Clone)]
+pub struct Context<'a> {
+    pub workspace: &'a Workspace,
+    pub request: &'a Request,
+    pub environment: Option<&'a str>,
+    /// Runtime values from `extract` and scripts.
+    pub runtime: Option<&'a IndexMap<String, String>>,
+    /// For `{{ response.<id>... }}`.
+    pub responses: Option<Arc<dyn Responses>>,
+}
+
+impl<'a> Context<'a> {
+    pub fn new(workspace: &'a Workspace, request: &'a Request) -> Self {
+        Self { workspace, request, environment: None, runtime: None, responses: None }
+    }
+
+    /// The variables of this request.
+    pub fn scope(&self) -> Scope {
+        let scope = Scope::for_request(self.workspace, self.request, self.environment, self.runtime);
+        match &self.responses {
+            Some(responses) => scope.with_responses(responses.clone()),
+            None => scope,
+        }
+    }
+}
+
+/// Auth that needs a round trip while sending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingAuth {
+    None,
+    Digest(DigestCredentials),
+    OAuth2(OAuthPlan),
+}
+
+/// A request ready to send.
+#[derive(Clone, Debug)]
+pub struct Prepared {
+    pub request_id: String,
+    pub http: HttpRequest,
+    pub auth: PendingAuth,
+    /// Values to hide when the request is stored or shown.
+    pub secrets: Vec<String>,
+    /// Hide the whole `Authorization` header (its credentials came from secrets or a
+    /// fetched token).
+    pub mask_authorization: bool,
+}
+
+impl Prepared {
+    /// `request` with secret values replaced by [`MASK`].
+    pub fn masked(&self, request: &HttpRequest) -> HttpRequest {
+        mask(request, &self.secrets, self.mask_authorization)
+    }
+}
+
+/// `request` with every value in `secrets` replaced by [`MASK`].
+pub fn mask(request: &HttpRequest, secrets: &[String], hide_authorization: bool) -> HttpRequest {
+    let hide = |text: &str| secrets.iter().filter(|s| !s.is_empty()).fold(text.to_string(), |text, s| text.replace(s.as_str(), MASK));
+    let mut masked = request.clone();
+    masked.url = hide(&masked.url);
+    for (_, value) in &mut masked.query {
+        *value = hide(value);
+    }
+    for (name, value) in &mut masked.headers {
+        *value = if hide_authorization && name.eq_ignore_ascii_case("authorization") { MASK.into() } else { hide(value) };
+    }
+    if let Body::Bytes { data, .. } = &mut masked.body {
+        if let Ok(text) = std::str::from_utf8(data) {
+            let hidden = hide(text);
+            if hidden != text {
+                *data = hidden.into_bytes();
+            }
+        }
+    }
+    masked
+}
+
+fn enabled(rows: &[KeyValue]) -> impl Iterator<Item = &KeyValue> {
+    rows.iter().filter(|row| row.enabled && !row.name.trim().is_empty())
+}
+
+/// The auth that applies: the request's, else the nearest folder's that is not
+/// `inherit`.
+pub fn effective_auth<'a>(workspace: &'a Workspace, request: &'a Request) -> (&'a Auth, Option<String>) {
+    if request.auth.kind != AuthKind::Inherit {
+        return (&request.auth, None);
+    }
+    workspace
+        .folder_chain(&request.id)
+        .into_iter()
+        .rev()
+        .find(|(_, settings)| settings.auth.kind != AuthKind::Inherit)
+        .map_or((&request.auth, None), |(id, settings)| (&settings.auth, Some(id.to_string())))
+}
+
+/// Resolve `ctx.request` into a request the HTTP layer can send.
+pub fn prepare(ctx: &Context) -> Result<Prepared, PrepareError> {
+    let scope = ctx.scope();
+    let workspace = ctx.workspace;
+    let request = ctx.request;
+    let defaults = &workspace.config.defaults;
+    let render = |field: &str, text: &str| scope.render(text).map_err(|error| PrepareError::var(field, error));
+
+    // URL
+    let url = render("url", request.url.trim())?;
+    if url.trim().is_empty() {
+        return Err(PrepareError::Invalid("The URL is empty".into()));
+    }
+    let url = path_params(url.trim(), &scope)?;
+    let base_url = defaults.base_url.as_deref().map(|base| render("defaults.base_url", base)).transpose()?;
+    let url = resolve_url(base_url.as_deref(), &url).ok_or_else(|| {
+        PrepareError::Invalid("The URL is relative, but config.yaml has no defaults.base_url".into())
+    })?;
+    let mut http = HttpRequest::new(request.method.as_str(), url);
+
+    // Query
+    for row in enabled(&request.query) {
+        http.query.push((render("query", row.name.trim())?, render(&format!("query {}", row.name.trim()), &row.value)?));
+    }
+
+    // Headers: the request's, then folders from the nearest up, then config defaults;
+    // a name set closer to the request wins.
+    let folders = workspace.folder_chain(&request.id);
+    let layers = std::iter::once(&request.headers[..])
+        .chain(folders.iter().rev().map(|(_, settings)| &settings.headers[..]))
+        .chain(std::iter::once(&defaults.headers[..]));
+    for (depth, rows) in layers.enumerate() {
+        let already: Vec<String> = http.headers.iter().map(|(name, _)| name.to_ascii_lowercase()).collect();
+        for row in enabled(rows) {
+            let name = row.name.trim();
+            if depth > 0 && already.contains(&name.to_ascii_lowercase()) {
+                continue;
+            }
+            http.headers.push((name.to_string(), render(&format!("header {name}"), &row.value)?));
         }
     }
 
-    let has_header = |name: &str| request.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
-    match item.auth.kind {
-        // Folder auth is not resolved yet, so inheriting sends no auth.
-        AuthKind::None | AuthKind::Inherit => {}
-        _ if has_header("authorization") => {}
+    // Auth
+    let has_header = |http: &HttpRequest, name: &str| http.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+    let (auth, _) = effective_auth(workspace, request);
+    let secrets_before = scope.secret_values().len();
+    let mut pending = PendingAuth::None;
+    let field = |name: &str| format!("auth {name}");
+    match auth.kind {
+        AuthKind::Inherit | AuthKind::None => {}
+        _ if auth.kind != AuthKind::ApiKey && has_header(&http, "authorization") => {}
         AuthKind::Bearer => {
-            request.headers.push(("Authorization".into(), format!("Bearer {}", item.auth.token.trim())));
+            let token = render(&field("token"), auth.token.trim())?;
+            http.headers.push(("Authorization".into(), format!("Bearer {token}")));
         }
         AuthKind::Basic => {
-            let credentials = format!("{}:{}", item.auth.username, item.auth.password);
+            let credentials = format!("{}:{}", render(&field("username"), &auth.username)?, render(&field("password"), &auth.password)?);
             let encoded = base64::engine::general_purpose::STANDARD.encode(credentials);
-            request.headers.push(("Authorization".into(), format!("Basic {encoded}")));
+            http.headers.push(("Authorization".into(), format!("Basic {encoded}")));
         }
-        kind => return Err(format!("{} auth is not supported yet", kind.label())),
+        AuthKind::ApiKey => {
+            let name = render(&field("name"), auth.key_name.trim())?;
+            if name.is_empty() {
+                return Err(PrepareError::Invalid("The API key has no header or parameter name".into()));
+            }
+            let value = render(&field("value"), &auth.key_value)?;
+            match auth.key_in {
+                ApiKeyIn::Header if !has_header(&http, &name) => http.headers.push((name, value)),
+                ApiKeyIn::Header => {}
+                ApiKeyIn::Query => http.query.push((name, value)),
+            }
+        }
+        AuthKind::Digest => {
+            pending = PendingAuth::Digest(DigestCredentials {
+                username: render(&field("username"), &auth.username)?,
+                password: render(&field("password"), &auth.password)?,
+            });
+        }
+        AuthKind::OAuth2 => {
+            let oauth = &auth.oauth;
+            let token_url = render(&field("token_url"), oauth.token_url.trim())?;
+            if token_url.is_empty() {
+                return Err(PrepareError::Invalid("OAuth 2 needs a token URL".into()));
+            }
+            pending = PendingAuth::OAuth2(OAuthPlan {
+                grant: oauth.grant,
+                token_url,
+                client_id: render(&field("client_id"), &oauth.client_id)?,
+                client_secret: render(&field("client_secret"), &oauth.client_secret)?,
+                scope: render(&field("scope"), &oauth.scope)?,
+                username: render(&field("username"), &auth.username)?,
+                password: render(&field("password"), &auth.password)?,
+            });
+        }
     }
+    let mask_authorization = scope.secret_values().len() > secrets_before
+        || matches!(pending, PendingAuth::OAuth2(_))
+        || matches!(auth.kind, AuthKind::Basic);
 
-    if let Some(content_type) = item.body.kind.content_type() {
-        let data = match item.body.kind {
-            BodyKind::Form => encode_form(&item.body.content),
-            _ => item.body.content.clone(),
-        };
-        request.body = Body::with_type(content_type, data.into_bytes());
+    // Body and options
+    http.body = body::encode(&request.body, &scope, workspace.project_dir())?;
+    http.options = options(request, workspace);
+
+    Ok(Prepared {
+        request_id: request.id.clone(),
+        http,
+        auth: pending,
+        secrets: scope.secret_values(),
+        mask_authorization,
+    })
+}
+
+/// The request's options over `config.yaml`'s defaults, over the built-in defaults.
+pub fn options(request: &Request, workspace: &Workspace) -> RequestOptions {
+    let set = request.options.over(&workspace.config.defaults.options);
+    let builtin = RequestOptions::default();
+    RequestOptions {
+        timeout: set.timeout.map_or(builtin.timeout, |t| (!t.is_zero()).then_some(t)),
+        follow_redirects: set.follow_redirects.unwrap_or(builtin.follow_redirects),
+        max_redirects: set.max_redirects.map_or(builtin.max_redirects, |n| n as usize),
+        verify_tls: set.verify_tls.unwrap_or(builtin.verify_tls),
     }
+}
 
-    check_no_variables(&request)?;
-    Ok(request)
+/// Replace `:name` path segments with the variable `name`, when there is one.
+fn path_params(url: &str, scope: &Scope) -> Result<String, PrepareError> {
+    if !url.contains("/:") {
+        return Ok(url.to_string());
+    }
+    let (before_query, query) = match url.find(['?', '#']) {
+        Some(at) => url.split_at(at),
+        None => (url, ""),
+    };
+    let segments: Vec<String> = before_query
+        .split('/')
+        .map(|segment| match segment.strip_prefix(':') {
+            Some(name) if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') => {
+                match scope.lookup(name) {
+                    Ok(resolved) => Ok(resolved.value),
+                    Err(VarError::Unknown { .. }) => Ok(segment.to_string()),
+                    Err(error) => Err(PrepareError::var("url", error)),
+                }
+            }
+            _ => Ok(segment.to_string()),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(format!("{}{query}", segments.join("/")))
 }
 
 /// `None` when `url` is relative and there is no base URL to join it to.
 fn resolve_url(base_url: Option<&str>, url: &str) -> Option<String> {
-    let join = |sep: &str| base_url.map(|base| format!("{}{sep}{url}", base.trim_end_matches('/')));
-    if url.contains("://") || url.starts_with("{{") {
+    let join = |sep: &str| base_url.filter(|b| !b.trim().is_empty()).map(|base| format!("{}{sep}{url}", base.trim().trim_end_matches('/')));
+    if url.contains("://") {
         Some(url.to_string())
     } else if url.starts_with('/') {
         join("")
     } else if url.starts_with("localhost") || url.starts_with("127.") {
         Some(format!("http://{url}"))
-    } else if url.contains('.') && !url.starts_with('.') {
+    } else if url.split('/').next().is_some_and(|host| host.contains('.') && !host.starts_with('.')) {
         Some(format!("https://{url}"))
     } else {
         join("/")
     }
 }
 
-/// `a=1` lines (or `&`-joined pairs) to `a=1&b=2`, percent-encoding each part.
-fn encode_form(content: &str) -> String {
-    content
-        .split(['\n', '&'])
-        .map(str::trim)
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            format!("{}={}", form_escape(name.trim()), form_escape(value.trim()))
-        })
-        .collect::<Vec<_>>()
-        .join("&")
+/// The result of sending a prepared request.
+#[derive(Debug)]
+pub struct Executed {
+    /// The request as finally sent, auth included.
+    pub sent: HttpRequest,
+    /// `sent` with secrets hidden, for history and display.
+    pub masked: HttpRequest,
+    pub result: Result<HttpResponse, String>,
+    /// A token fetched for OAuth 2, to cache under the given key.
+    pub new_token: Option<(String, CachedToken)>,
 }
 
-fn form_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => out.push(byte as char),
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
-
-/// Variable resolution does not exist yet. Sending `{{ name }}` literally would hit
-/// the server with garbage, so it is an error that names the variable instead.
-fn check_no_variables(request: &HttpRequest) -> Result<(), String> {
-    let mut texts: Vec<&str> = vec![&request.url];
-    for (name, value) in request.query.iter().chain(&request.headers) {
-        texts.push(name);
-        texts.push(value);
-    }
-    let body = match &request.body {
-        Body::Bytes { data, .. } => String::from_utf8_lossy(data).into_owned(),
-        Body::None => String::new(),
+/// Send `prepared`. `cached` is the token cached for its OAuth 2 plan, if any.
+pub async fn execute(client: &HttpClient, prepared: &Prepared, cached: Option<CachedToken>) -> Executed {
+    let mut http = prepared.http.clone();
+    let mut new_token = None;
+    let finish = |http: HttpRequest, result, new_token| Executed {
+        masked: prepared.masked(&http),
+        sent: http,
+        result,
+        new_token,
     };
-    texts.push(&body);
-    for text in texts {
-        if let Some(start) = text.find("{{") {
-            let rest = &text[start + 2..];
-            let name = rest.find("}}").map_or(rest, |end| &rest[..end]).trim();
-            return Err(format!("Variables are not supported yet: {{{{ {name} }}}}"));
+
+    if let PendingAuth::OAuth2(plan) = &prepared.auth {
+        let token = match cached.filter(auth::token_is_fresh) {
+            Some(token) => token,
+            None => {
+                let mut token_request = plan.token_request();
+                token_request.options = http.options.clone();
+                let fetched = match client.send(&token_request).await {
+                    Ok(response) => auth::parse_token_response(&response),
+                    Err(err) => Err(err.to_string()),
+                };
+                match fetched {
+                    Ok(token) => {
+                        new_token = Some((plan.cache_key(), token.clone()));
+                        token
+                    }
+                    Err(message) => return finish(http, Err(format!("OAuth 2 token: {message}")), None),
+                }
+            }
+        };
+        if !http.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("authorization")) {
+            http.headers.push(("Authorization".into(), format!("Bearer {}", token.access_token)));
         }
     }
-    Ok(())
+
+    let mut result = client.send(&http).await.map_err(|err| err.to_string());
+
+    if let (PendingAuth::Digest(credentials), Ok(response)) = (&prepared.auth, &result) {
+        let challenge = response
+            .headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("www-authenticate"))
+            .map(|(_, v)| v.as_str())
+            .find(|v| v.trim_start().to_ascii_lowercase().starts_with("digest"));
+        if let (401, Some(challenge)) = (response.status, challenge) {
+            let uri = request_uri(&response.url);
+            let cnonce = format!("{:016x}", fastrand::u64(..));
+            let method = response.method.clone();
+            if let Some(header) = auth::digest_authorization(challenge, credentials, &method, &uri, &cnonce) {
+                http.headers.retain(|(n, _)| !n.eq_ignore_ascii_case("authorization"));
+                http.headers.push(("Authorization".into(), header));
+                result = client.send(&http).await.map_err(|err| err.to_string());
+            }
+        }
+    }
+
+    let mut done = finish(http, result, new_token);
+    if matches!(prepared.auth, PendingAuth::Digest(_)) {
+        done.masked = mask(&done.sent, &prepared.secrets, true);
+    }
+    done
+}
+
+/// The path and query of an absolute URL: what Digest signs.
+fn request_uri(url: &str) -> String {
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let path = after_scheme.find('/').map_or("/", |at| &after_scheme[at..]);
+    path.split('#').next().unwrap_or(path).to_string()
+}
+
+/// The newest stored responses, for `{{ response.<id>... }}`.
+pub struct StoredResponses(pub History);
+
+impl Responses for StoredResponses {
+    fn latest(&self, request_id: &str) -> Option<StoredResponse> {
+        let summaries = self.0.list(request_id).ok()?;
+        let newest = summaries.iter().find(|summary| summary.status.is_some())?;
+        match self.0.load(request_id, &newest.id).ok()?.outcome {
+            Outcome::Response { response, .. } => Some(StoredResponse {
+                status: response.status,
+                headers: response.headers,
+                body: response.body,
+            }),
+            Outcome::Failed { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use paralysis_workspace::{Auth, Method};
+    use std::fs;
+    use std::time::Duration;
 
-    fn item(url: &str) -> Request {
-        Request::new("t", "t.yaml", Method::Get, url)
+    use paralysis_workspace::{BodyKind, Method, OAuthGrant, RequestBody, TreeNode, DIR_NAME};
+
+    use super::*;
+
+    fn workspace(files: &[(&str, &str)]) -> (tempfile::TempDir, Workspace) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(DIR_NAME);
+        fs::create_dir_all(root.join("requests")).unwrap();
+        for (path, text) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let ws = Workspace::load(&root).unwrap();
+        assert!(ws.problems.is_empty(), "{:?}", ws.problems);
+        (temp, ws)
     }
 
-    fn defaults(base_url: &str) -> Defaults {
-        Defaults { base_url: Some(base_url.into()), ..Default::default() }
+    fn find(ws: &Workspace, id: &str) -> Request {
+        match TreeNode::find(&ws.tree, id) {
+            Some(TreeNode::Request(request)) => request.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn prepare_in(ws: &Workspace, request: &Request, env: Option<&str>) -> Result<Prepared, PrepareError> {
+        prepare(&Context { environment: env, ..Context::new(ws, request) })
+    }
+
+    fn header<'a>(http: &'a HttpRequest, name: &str) -> Option<&'a str> {
+        http.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 
     #[test]
@@ -151,74 +465,142 @@ mod tests {
         assert_eq!(resolve_url(base, "http://x.test/a").unwrap(), "http://x.test/a");
         assert_eq!(resolve_url(base, "example.com/a").unwrap(), "https://example.com/a");
         assert_eq!(resolve_url(base, "localhost:8080/a").unwrap(), "http://localhost:8080/a");
+        assert_eq!(resolve_url(base, "users/v1.2").unwrap(), "https://api.test/users/v1.2");
         assert_eq!(resolve_url(None, "/users"), None);
+        assert_eq!(resolve_url(Some(""), "/users"), None);
         assert_eq!(resolve_url(None, "http://x.test/a").unwrap(), "http://x.test/a");
+        assert_eq!(request_uri("https://h.test/a/b?c=1#x"), "/a/b?c=1");
+        assert_eq!(request_uri("https://h.test"), "/");
     }
 
     #[test]
-    fn relative_url_without_base_url_is_an_error() {
-        let err = to_http(&item("/a"), &Defaults::default()).unwrap_err();
-        assert!(err.contains("base_url"), "{err}");
+    fn resolves_variables_everywhere() {
+        let (_t, ws) = workspace(&[
+            ("config.yaml", "defaults:\n  base_url: '{{ base_url }}'\n  timeout: 5s\n  headers:\n    Accept: application/json\n"),
+            ("environments/dev.yaml", "variables:\n  base_url: http://dev.test/v1\n  id: '42'\n  token: !secret\n"),
+            ("local/secrets.yaml", "environments:\n  dev:\n    token: s3cret\n"),
+            (
+                "requests/users/get.yaml",
+                "url: /users/:id\nquery:\n  q: '{{ id }}'\nheaders:\n  X-Token: '{{ token }}'\nbody:\n  type: json\n  content: '{\"t\": \"{{ token }}\"}'\noptions:\n  follow_redirects: false\n",
+            ),
+        ]);
+        let request = find(&ws, "users/get");
+        let prepared = prepare_in(&ws, &request, Some("dev")).unwrap();
+        let http = &prepared.http;
+        assert_eq!(http.url, "http://dev.test/v1/users/42");
+        assert_eq!(http.query, [("q".to_string(), "42".to_string())]);
+        assert_eq!(header(http, "x-token"), Some("s3cret"));
+        assert_eq!(header(http, "accept"), Some("application/json"));
+        assert_eq!(http.options.timeout, Some(Duration::from_secs(5)));
+        assert!(!http.options.follow_redirects);
+
+        let masked = prepared.masked(http);
+        assert_eq!(header(&masked, "x-token"), Some(MASK));
+        let Body::Bytes { data, .. } = &masked.body else { panic!() };
+        assert_eq!(String::from_utf8_lossy(data), "{\"t\": \"•••\"}");
+
+        let err = prepare_in(&ws, &request, None).unwrap_err();
+        assert!(matches!(err, PrepareError::Var { error: VarError::Unknown { .. }, .. }), "{err}");
+        assert!(err.to_string().contains("base_url"), "{err}");
     }
 
     #[test]
-    fn skips_disabled_and_empty_rows() {
-        let mut request = item("/a");
-        request.query = vec![
-            KeyValue::new("a", "1"),
-            KeyValue { enabled: false, ..KeyValue::new("b", "2") },
-            KeyValue::new("  ", "x"),
-        ];
-        let http = to_http(&request, &defaults("http://h")).unwrap();
-        assert_eq!(http.query, vec![("a".to_string(), "1".to_string())]);
+    fn folder_headers_and_auth_are_inherited() {
+        let (_t, ws) = workspace(&[
+            ("config.yaml", "defaults:\n  base_url: http://h.test\n  headers:\n    X-Level: config\n    X-Config: c\n"),
+            ("requests/_folder.yaml", "headers:\n  X-Level: root\nauth:\n  type: bearer\n  token: root-token\n"),
+            ("requests/admin/_folder.yaml", "headers:\n  X-Level: admin\n  X-Admin: a\nauth:\n  type: basic\n  username: u\n  password: p\n"),
+            ("requests/admin/list.yaml", "url: /list\nheaders:\n  X-Level: request\n"),
+            ("requests/admin/open.yaml", "url: /open\nauth:\n  type: none\n"),
+            ("requests/health.yaml", "url: /health\n"),
+        ]);
+        let list = prepare_in(&ws, &find(&ws, "admin/list"), None).unwrap().http;
+        assert_eq!(header(&list, "x-level"), Some("request"));
+        assert_eq!(header(&list, "x-admin"), Some("a"));
+        assert_eq!(header(&list, "x-config"), Some("c"));
+        assert_eq!(list.headers.iter().filter(|(n, _)| n == "X-Level").count(), 1);
+        assert_eq!(header(&list, "authorization"), Some("Basic dTpw"));
+
+        let open = prepare_in(&ws, &find(&ws, "admin/open"), None).unwrap().http;
+        assert_eq!(header(&open, "authorization"), None);
+        let health = prepare_in(&ws, &find(&ws, "health"), None).unwrap().http;
+        assert_eq!(header(&health, "authorization"), Some("Bearer root-token"));
+        assert_eq!(header(&health, "x-level"), Some("root"));
     }
 
     #[test]
-    fn default_headers_unless_the_request_sets_them() {
-        let mut request = item("/a");
-        request.headers.push(KeyValue::new("accept", "text/plain"));
-        let mut defaults = defaults("http://h");
-        defaults.headers = vec![KeyValue::new("Accept", "application/json"), KeyValue::new("X-Client", "p")];
-        let http = to_http(&request, &defaults).unwrap();
-        assert_eq!(
-            http.headers,
-            vec![("accept".to_string(), "text/plain".to_string()), ("X-Client".to_string(), "p".to_string())]
-        );
+    fn api_key_digest_and_oauth() {
+        let (_t, ws) = workspace(&[]);
+        let mut request = Request::new("r", "", Method::Get, "http://h.test/a");
+        request.auth = Auth { kind: AuthKind::ApiKey, key_name: "key".into(), key_value: "v".into(), key_in: ApiKeyIn::Query, ..Default::default() };
+        assert_eq!(prepare_in(&ws, &request, None).unwrap().http.query, [("key".to_string(), "v".to_string())]);
+        request.auth.key_in = ApiKeyIn::Header;
+        assert_eq!(header(&prepare_in(&ws, &request, None).unwrap().http, "key"), Some("v"));
+
+        request.auth = Auth { kind: AuthKind::Digest, username: "u".into(), password: "p".into(), ..Default::default() };
+        let prepared = prepare_in(&ws, &request, None).unwrap();
+        assert_eq!(prepared.auth, PendingAuth::Digest(DigestCredentials { username: "u".into(), password: "p".into() }));
+
+        request.auth = Auth { kind: AuthKind::OAuth2, ..Default::default() };
+        assert!(prepare_in(&ws, &request, None).is_err());
+        request.auth.oauth.token_url = "https://auth.test/token".into();
+        request.auth.oauth.grant = OAuthGrant::ClientCredentials;
+        let prepared = prepare_in(&ws, &request, None).unwrap();
+        assert!(matches!(prepared.auth, PendingAuth::OAuth2(_)));
+        assert!(prepared.mask_authorization);
     }
 
     #[test]
-    fn adds_auth_unless_a_header_sets_it() {
-        let mut request = item("/a");
-        request.auth = Auth { kind: AuthKind::Basic, username: "user".into(), password: "passwd".into(), ..Default::default() };
-        let http = to_http(&request, &defaults("http://h")).unwrap();
-        assert_eq!(http.headers, vec![("Authorization".to_string(), "Basic dXNlcjpwYXNzd2Q=".to_string())]);
-
+    fn an_authorization_header_wins() {
+        let (_t, ws) = workspace(&[]);
+        let mut request = Request::new("r", "", Method::Get, "http://h.test/");
+        request.auth = Auth::basic("user", "passwd");
+        assert_eq!(header(&prepare_in(&ws, &request, None).unwrap().http, "authorization"), Some("Basic dXNlcjpwYXNzd2Q="));
         request.headers.push(KeyValue::new("authorization", "Custom x"));
-        let http = to_http(&request, &defaults("http://h")).unwrap();
+        let http = prepare_in(&ws, &request, None).unwrap().http;
         assert_eq!(http.headers.len(), 1);
         assert_eq!(http.headers[0].1, "Custom x");
     }
 
     #[test]
-    fn encodes_bodies() {
-        let mut request = item("/a");
-        request.body = paralysis_workspace::RequestBody::text(BodyKind::Form, "name=Test User\na&b=c=d");
-        let http = to_http(&request, &defaults("http://h")).unwrap();
-        let Body::Bytes { content_type, data } = http.body else { panic!() };
-        assert_eq!(content_type.as_deref(), Some("application/x-www-form-urlencoded"));
-        assert_eq!(String::from_utf8(data).unwrap(), "name=Test+User&a=&b=c%3Dd");
-
-        request.body.kind = BodyKind::None;
-        assert!(to_http(&request, &defaults("http://h")).unwrap().body.is_none());
+    fn bodies_and_empty_urls() {
+        let (_t, ws) = workspace(&[]);
+        let mut request = Request::new("r", "", Method::Post, "http://h.test/");
+        request.body = RequestBody::text(BodyKind::Form, "a=1");
+        let Body::Bytes { content_type, data } = prepare_in(&ws, &request, None).unwrap().http.body else { panic!() };
+        assert_eq!((content_type.as_deref(), &data[..]), (Some("application/x-www-form-urlencoded"), &b"a=1"[..]));
+        request.url = "  ".into();
+        assert_eq!(prepare_in(&ws, &request, None).unwrap_err(), PrepareError::Invalid("The URL is empty".into()));
     }
 
     #[test]
-    fn refuses_unresolved_variables() {
-        let err = to_http(&item("/users/{{ id }}"), &defaults("http://h")).unwrap_err();
-        assert!(err.contains("{{ id }}"), "{err}");
-        let mut request = item("/a");
-        request.headers.push(KeyValue::new("X", "{{token}}"));
-        let err = to_http(&request, &defaults("http://h")).unwrap_err();
-        assert!(err.contains("{{ token }}"), "{err}");
+    fn stored_responses_feed_response_variables() {
+        let (_t, ws) = workspace(&[]);
+        let history = History::new(&ws.dir);
+        let response = HttpResponse {
+            status: 200,
+            reason: None,
+            version: "HTTP/1.1".into(),
+            url: "http://h.test/login".into(),
+            method: "POST".into(),
+            headers: vec![],
+            body: br#"{"token":"abc"}"#.to_vec(),
+            remote_addr: None,
+            resolved: vec![],
+            redirects: vec![],
+            timing: Default::default(),
+        };
+        let entry = paralysis_history::Entry::response(
+            std::time::SystemTime::now(),
+            None,
+            HttpRequest::new("POST", "http://h.test/login"),
+            response,
+        );
+        history.record("auth/login", &entry).unwrap();
+        let request = Request::new("me", "", Method::Get, "http://h.test/me?t={{ response.auth/login.body.token }}");
+        let ctx = Context { responses: Some(Arc::new(StoredResponses(history))), ..Context::new(&ws, &request) };
+        assert_eq!(prepare(&ctx).unwrap().http.url, "http://h.test/me?t=abc");
+        let missing = Request::new("me", "", Method::Get, "http://h.test/{{ response.nope.status }}");
+        assert_eq!(prepare(&Context { request: &missing, ..ctx }).unwrap_err().needs_response(), Some("nope"));
     }
 }

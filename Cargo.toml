@@ -24,6 +24,9 @@ tower-layer = "0.3"
 tower-service = "0.3"
 uuid = { version = "1.29", features = ["v4"] }
 fastrand = "2.5"
+md-5 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
 paralysis-history = { path = "crates/paralysis-history" }
 paralysis-cli = { path = "crates/paralysis-cli" }
 paralysis-http = { path = "crates/paralysis-http" }
