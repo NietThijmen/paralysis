@@ -76,6 +76,42 @@ requests against [httpbingo.org](https://httpbingo.org) covering JSON and form b
 auth, redirects, cookies, binary and HTML responses, error statuses and slow responses.
 Run `cargo run` from the repository root to try it.
 
+## Command line
+
+The same binary runs headless, for scripts and CI. With no command it opens the GUI.
+
+```sh
+paralysis init [DIR]                 # create .paralysis/ in DIR (default: here)
+paralysis list [FOLDER]              # list requests (alias: ls)
+paralysis env list                   # list environments; * marks the default
+paralysis run basics/get             # send one request: body to stdout, status to stderr
+paralysis run auth/ health --fail    # run a folder and more; one line per request
+paralysis run .                      # run every request in the workspace
+```
+
+A target is a request id (`auth/login`), a folder (`auth` or `auth/`), the path of a
+request file or folder (so shell completion works), or `.` for everything. `-C DIR`
+looks for the workspace from `DIR` instead of the current directory.
+
+Options for `run`:
+
+| Option            | Effect                                                         |
+|-------------------|----------------------------------------------------------------|
+| `-i, --include`   | Print the status line and response headers before the body     |
+| `-v, --verbose`   | Print the request as sent, redirects, timing and headers to stderr |
+| `-q, --quiet`     | Print only the body                                            |
+| `-o, --output F`  | Write the body to `F` (single request only)                    |
+| `--pretty WHEN`   | Re-indent JSON: `auto` (when stdout is a terminal), `always`, `never` |
+| `-f, --fail`      | Count 4xx and 5xx responses as failures                        |
+| `--timeout SECS`  | Give up after `SECS` seconds (default 30, `0` waits forever)   |
+| `--no-follow`     | Do not follow redirects                                        |
+| `-k, --insecure`  | Accept invalid TLS certificates                                |
+
+Binary bodies are not dumped on a terminal; pipe them or use `--output`. Exit codes:
+`0` all requests got a response (and, with `--fail`, none was 4xx/5xx), `1` a request
+failed, `2` a usage or workspace error before anything was sent. Colors follow
+[`NO_COLOR`](https://no-color.org).
+
 ## Workspace layout
 
 ```

@@ -1,0 +1,10 @@
+[package]
+name = "paralysis-resolve"
+version.workspace = true
+edition.workspace = true
+description = "Turns Paralysis workspace requests into requests the HTTP layer can send"
+
+[dependencies]
+base64.workspace = true
+paralysis-http.workspace = true
+paralysis-workspace.workspace = true

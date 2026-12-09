@@ -17,7 +17,10 @@ indexmap = { version = "2.14.2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10.0"
 tempfile = "3"
+clap = { version = "4.5", features = ["derive"] }
+paralysis-cli = { path = "crates/paralysis-cli" }
 paralysis-http = { path = "crates/paralysis-http" }
+paralysis-resolve = { path = "crates/paralysis-resolve" }
 paralysis-ui = { path = "crates/paralysis-ui" }
 paralysis-workspace = { path = "crates/paralysis-workspace" }
 
@@ -27,6 +30,5 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+paralysis-cli.workspace = true
 paralysis-ui.workspace = true
-reqwest.workspace = true
-tokio.workspace = true

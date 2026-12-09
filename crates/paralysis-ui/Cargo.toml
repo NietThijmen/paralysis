@@ -5,9 +5,9 @@ edition.workspace = true
 description = "GPUI front end for Paralysis"
 
 [dependencies]
-base64.workspace = true
 gpui.workspace = true
 paralysis-http.workspace = true
+paralysis-resolve.workspace = true
 paralysis-workspace.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
