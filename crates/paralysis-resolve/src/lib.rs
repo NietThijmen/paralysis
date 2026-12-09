@@ -9,6 +9,7 @@
 
 pub mod auth;
 mod body;
+pub mod chain;
 
 use std::fmt;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use base64::Engine;
 use indexmap::IndexMap;
 use paralysis_history::{History, Outcome};
 use paralysis_http::{Body, HttpClient, HttpRequest, HttpResponse, RequestOptions};
+use paralysis_script::{Report, ScriptSource, Stage, TestResult};
 use paralysis_vars::{Responses, Scope, StoredResponse, VarError};
 use paralysis_workspace::{ApiKeyIn, Auth, AuthKind, CachedToken, KeyValue, Request, Workspace};
 
@@ -105,6 +107,16 @@ pub struct Prepared {
     /// Hide the whole `Authorization` header (its credentials came from secrets or a
     /// fetched token).
     pub mask_authorization: bool,
+    pub environment: Option<String>,
+    /// Folder and request scripts, root first.
+    pub pre_scripts: Vec<ScriptSource>,
+    pub post_scripts: Vec<ScriptSource>,
+    /// The request's resolved variables, for scripts. Empty when it has none.
+    pub variables: IndexMap<String, String>,
+    /// `extract`: runtime variable name → response path.
+    pub extract: Vec<(String, String)>,
+    /// `assert` lines, and each with its variables resolved (or why that failed).
+    pub asserts: Vec<(String, Result<String, String>)>,
 }
 
 impl Prepared {
@@ -257,12 +269,32 @@ pub fn prepare(ctx: &Context) -> Result<Prepared, PrepareError> {
     http.body = body::encode(&request.body, &scope, workspace.project_dir())?;
     http.options = options(request, workspace);
 
+    let pre_scripts = paralysis_script::collect(workspace, request, Stage::Pre).map_err(PrepareError::Invalid)?;
+    let post_scripts = paralysis_script::collect(workspace, request, Stage::Post).map_err(PrepareError::Invalid)?;
+    let variables = if pre_scripts.is_empty() && post_scripts.is_empty() {
+        IndexMap::new()
+    } else {
+        scope.all().into_iter().filter_map(|(name, value)| Some((name, value.ok()?.value))).collect()
+    };
+
     Ok(Prepared {
         request_id: request.id.clone(),
         http,
         auth: pending,
         secrets: scope.secret_values(),
         mask_authorization,
+        environment: ctx.environment.map(str::to_string),
+        pre_scripts,
+        post_scripts,
+        variables,
+        extract: enabled(&request.extract).map(|row| (row.name.trim().to_string(), row.value.trim().to_string())).collect(),
+        asserts: request
+            .assert
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .map(|line| (line.to_string(), scope.render(line).map_err(|err| err.to_string())))
+            .collect(),
     })
 }
 
@@ -329,18 +361,51 @@ pub struct Executed {
     pub result: Result<HttpResponse, String>,
     /// A token fetched for OAuth 2, to cache under the given key.
     pub new_token: Option<(String, CachedToken)>,
+    /// What scripts logged, tested and set, pre and post together.
+    pub report: Report,
+    /// A post-response script failed; the response is still there.
+    pub script_error: Option<String>,
+    /// The request's `assert` lines, checked against the response.
+    pub asserts: Vec<TestResult>,
+}
+
+impl Executed {
+    /// Asserts and script tests together.
+    pub fn checks(&self) -> impl Iterator<Item = &TestResult> {
+        self.asserts.iter().chain(&self.report.tests)
+    }
+
+    /// How many asserts and script tests failed, plus one for a failed post script.
+    pub fn failed_checks(&self) -> usize {
+        self.checks().filter(|check| !check.passed).count() + usize::from(self.script_error.is_some())
+    }
 }
 
 /// Send `prepared`. `cached` is the token cached for its OAuth 2 plan, if any.
 pub async fn execute(client: &HttpClient, prepared: &Prepared, cached: Option<CachedToken>) -> Executed {
     let mut http = prepared.http.clone();
     let mut new_token = None;
-    let finish = |http: HttpRequest, result, new_token| Executed {
+    let mut report = Report::default();
+    let finish = |http: HttpRequest, result, new_token, report| Executed {
         masked: prepared.masked(&http),
         sent: http,
         result,
         new_token,
+        report,
+        script_error: None,
+        asserts: Vec::new(),
     };
+
+    let mut variables = prepared.variables.clone();
+    let name = prepared.environment.as_deref();
+    if !prepared.pre_scripts.is_empty() {
+        let (pre, result) = paralysis_script::run_pre(&prepared.pre_scripts, &mut http, &paralysis_script::Environment { name, variables: &variables });
+        variables.extend(pre.vars.clone());
+        report = pre;
+        if let Err(err) = result {
+            return finish(http, Err(format!("Pre-request script {err}")), None, report);
+        }
+    }
 
     if let PendingAuth::OAuth2(plan) = &prepared.auth {
         let token = match cached.filter(auth::token_is_fresh) {
@@ -357,7 +422,7 @@ pub async fn execute(client: &HttpClient, prepared: &Prepared, cached: Option<Ca
                         new_token = Some((plan.cache_key(), token.clone()));
                         token
                     }
-                    Err(message) => return finish(http, Err(format!("OAuth 2 token: {message}")), None),
+                    Err(message) => return finish(http, Err(format!("OAuth 2 token: {message}")), None, report),
                 }
             }
         };
@@ -387,7 +452,31 @@ pub async fn execute(client: &HttpClient, prepared: &Prepared, cached: Option<Ca
         }
     }
 
-    let mut done = finish(http, result, new_token);
+    let mut asserts = Vec::new();
+    if let Ok(response) = &result {
+        if (200..300).contains(&response.status) && !prepared.extract.is_empty() {
+            let (values, notes) = chain::extract(response, &prepared.extract);
+            for (name, value) in values {
+                variables.insert(name.clone(), value.clone());
+                report.vars.insert(name, value);
+            }
+            report.logs.extend(notes);
+        }
+        asserts = prepared.asserts.iter().map(|(line, rendered)| chain::check(response, line, rendered)).collect();
+    }
+
+    let mut script_error = None;
+    if let (false, Ok(response)) = (prepared.post_scripts.is_empty(), &result) {
+        let (post, outcome) = paralysis_script::run_post(&prepared.post_scripts, &http, response, &paralysis_script::Environment { name, variables: &variables });
+        report.logs.extend(post.logs);
+        report.tests.extend(post.tests);
+        report.vars.extend(post.vars);
+        script_error = outcome.err().map(|err| format!("Post-response script {err}"));
+    }
+
+    let mut done = finish(http, result, new_token, report);
+    done.script_error = script_error;
+    done.asserts = asserts;
     if matches!(prepared.auth, PendingAuth::Digest(_)) {
         done.masked = mask(&done.sent, &prepared.secrets, true);
     }

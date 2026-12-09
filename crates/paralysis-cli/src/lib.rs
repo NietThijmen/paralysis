@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use paralysis_workspace::{TreeNode, Workspace};
+use paralysis_workspace::{State, TreeNode, Workspace};
 
 pub use run::RunArgs;
 
@@ -69,13 +69,44 @@ enum Command {
     /// Work with environments.
     #[command(subcommand)]
     Env(EnvCommand),
+    /// Runtime variables set by `extract` and scripts.
+    #[command(subcommand)]
+    Vars(VarsCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum VarsCommand {
+    /// List the runtime variables of the selected environment.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Another environment's.
+        #[arg(short, long, value_name = "NAME")]
+        env: Option<String>,
+    },
+    /// Forget the runtime variables of the selected environment.
+    Clear {
+        /// Another environment's.
+        #[arg(short, long, value_name = "NAME", conflicts_with = "all")]
+        env: Option<String>,
+        /// Of every environment.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum EnvCommand {
-    /// List the environments; the default one is marked with `*`.
+    /// List the environments; the selected one is marked with `*`.
     #[command(visible_alias = "ls")]
     List,
+    /// Select the environment that the app and `run` use (stored in local/state.yaml).
+    Use {
+        /// An environment name; `--none` to use none.
+        #[arg(required_unless_present = "none")]
+        name: Option<String>,
+        #[arg(long, conflicts_with = "name")]
+        none: bool,
+    },
 }
 
 /// What the binary should do after parsing its arguments.
@@ -105,6 +136,9 @@ impl Command {
             Command::Init { dir } => init(dir.or(start)),
             Command::List { target } => load(start).and_then(|ws| list(&ws, target.as_deref())),
             Command::Env(EnvCommand::List) => load(start).map(|ws| env_list(&ws)),
+            Command::Env(EnvCommand::Use { name, .. }) => load(start).and_then(|ws| env_use(&ws, name)),
+            Command::Vars(VarsCommand::List { env }) => load(start).and_then(|ws| vars_list(&ws, env)),
+            Command::Vars(VarsCommand::Clear { env, all }) => load(start).and_then(|ws| vars_clear(&ws, env, all)),
             Command::Run(args) => load(start).and_then(|ws| run::run(&ws, &args)),
         };
         result.unwrap_or_else(|message| fail(&message))
@@ -210,12 +244,71 @@ fn env_list(workspace: &Workspace) -> ExitCode {
         eprintln!("No environments in {}", relative(&workspace.dir.join("environments")).display());
         return ExitCode::SUCCESS;
     }
-    let default = workspace.default_environment().map(|env| env.name.as_str());
+    let (state, _) = State::load(&workspace.dir);
+    let selected = selected_environment(workspace, &state);
     for env in &workspace.environments {
-        let mark = if Some(env.name.as_str()) == default { '*' } else { ' ' };
-        output::out!("{mark} {}", env.name);
+        let mark = if Some(env.name.as_str()) == selected.as_deref() { '*' } else { ' ' };
+        let unset = workspace.unset_secrets(Some(&env.name));
+        let note = if unset.is_empty() {
+            String::new()
+        } else {
+            output::Style::stdout().red(&format!("  unset secrets: {}", unset.join(", ")))
+        };
+        output::out!("{mark} {}{note}", env.name);
     }
     ExitCode::SUCCESS
+}
+
+/// The environment selected in `state.yaml`, else the default.
+fn selected_environment(workspace: &Workspace, state: &State) -> Option<String> {
+    state
+        .environment
+        .as_deref()
+        .and_then(|name| workspace.environment(name))
+        .or_else(|| workspace.default_environment())
+        .map(|env| env.name.clone())
+}
+
+fn env_use(workspace: &Workspace, name: Option<String>) -> Result<ExitCode, String> {
+    if let Some(name) = &name {
+        if workspace.environment(name).is_none() {
+            return Err(format!("no environment `{name}`"));
+        }
+    }
+    let (mut state, _) = State::load(&workspace.dir);
+    state.environment = name.clone();
+    state.save(&workspace.dir).map_err(|err| err.to_string())?;
+    match name {
+        Some(name) => eprintln!("Using {name}"),
+        None => eprintln!("Using no environment"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn vars_list(workspace: &Workspace, env: Option<String>) -> Result<ExitCode, String> {
+    let (state, _) = State::load(&workspace.dir);
+    let env = env.or_else(|| selected_environment(workspace, &state));
+    let Some(vars) = state.runtime(env.as_deref()).filter(|vars| !vars.is_empty()) else {
+        eprintln!("No runtime variables{}", env.map(|e| format!(" for {e}")).unwrap_or_default());
+        return Ok(ExitCode::SUCCESS);
+    };
+    let width = vars.keys().map(String::len).max().unwrap_or(0);
+    for (name, value) in vars {
+        output::out!("{name:<width$}  {value}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn vars_clear(workspace: &Workspace, env: Option<String>, all: bool) -> Result<ExitCode, String> {
+    let (mut state, _) = State::load(&workspace.dir);
+    if all {
+        state.clear_runtime(None);
+    } else {
+        let env = env.or_else(|| selected_environment(workspace, &state));
+        state.clear_runtime(Some(env.as_deref()));
+    }
+    state.save(&workspace.dir).map_err(|err| err.to_string())?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `path` relative to the current directory when it is inside it.

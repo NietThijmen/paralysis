@@ -61,6 +61,11 @@ pub struct RunArgs {
     /// Resolve variables with this environment instead of the selected or default one.
     #[arg(short, long, value_name = "NAME")]
     env: Option<String>,
+
+    /// Count failed asserts and script tests as failures (exit code 1), and list
+    /// every check.
+    #[arg(short, long)]
+    assert: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -170,6 +175,10 @@ impl<'a> Session<'a> {
             self.state.tokens.insert(key.clone(), token.clone());
             self.state_changed = true;
         }
+        for (name, value) in &executed.report.vars {
+            self.state.set_runtime(env, name, value.clone());
+            self.state_changed = true;
+        }
         self.record(&request.id, sent_at, &executed, elapsed);
         Ok(Sent { executed, elapsed })
     }
@@ -252,6 +261,7 @@ fn run_one(session: &mut Session, node: &TreeNode) -> Result<ExitCode, String> {
     }
     if !args.quiet {
         eprintln!("{}", summary(response, err));
+        print_report(&executed, args.assert, err);
     }
 
     let mut stdout = std::io::stdout().lock();
@@ -263,8 +273,28 @@ fn run_one(session: &mut Session, node: &TreeNode) -> Result<ExitCode, String> {
         eprintln!("{note}");
     }
 
-    let failed = args.fail && response.status >= 400;
+    let failed = (args.fail && response.status >= 400) || (args.assert && executed.failed_checks() > 0);
     Ok(if failed { ExitCode::from(EXIT_REQUEST_FAILED) } else { ExitCode::SUCCESS })
+}
+
+/// Script logs, and the asserts and script tests: all of them with `--assert`, else
+/// only the failed ones.
+fn print_report(executed: &Executed, all: bool, style: Style) {
+    for line in &executed.report.logs {
+        eprintln!("{}", style.dim(&format!("log: {line}")));
+    }
+    print_checks(executed, all, "", style);
+}
+
+fn print_checks(executed: &Executed, all: bool, indent: &str, style: Style) {
+    for check in executed.checks().filter(|check| all || !check.passed) {
+        let mark = if check.passed { style.green("✓") } else { style.red("✗") };
+        let detail = check.detail.as_deref().map(|d| style.dim(&format!(" ({d})"))).unwrap_or_default();
+        eprintln!("{indent}{mark} {}{detail}", check.name);
+    }
+    if let Some(error) = &executed.script_error {
+        eprintln!("{indent}{} {error}", style.red("✗"));
+    }
 }
 
 /// `200 OK · 142 ms · 2.1 KB`
@@ -408,18 +438,29 @@ fn run_batch(session: &mut Session, nodes: &[&TreeNode]) -> ExitCode {
     for node in nodes {
         let method = out.method(method_of(node));
         let id = format!("{:<width$}", node.id());
-        let result = session.send(node).and_then(|sent| sent.executed.result);
+        let sent = session.send(node);
+        let result = sent.as_ref().map_err(Clone::clone).and_then(|sent| sent.executed.result.clone());
         match result {
             Ok(response) => {
-                let failed = args.fail && response.status >= 400;
+                let executed = &sent.as_ref().expect("a response means it was sent").executed;
+                let failed_checks = executed.failed_checks();
+                let failed = (args.fail && response.status >= 400) || (args.assert && failed_checks > 0);
                 failures += usize::from(failed);
                 let mark = if failed { out.red("✗") } else { out.green("✓") };
+                let checks = match executed.checks().count() {
+                    0 => String::new(),
+                    total if failed_checks == 0 => out.dim(&format!("  {total}/{total} checks")),
+                    total => out.red(&format!("  {}/{total} checks", total - failed_checks)),
+                };
                 out!(
-                    "{mark} {} {method} {id}  {:>8}  {:>8}",
+                    "{mark} {} {method} {id}  {:>8}  {:>8}{checks}",
                     out.status(response.status, &response.status.to_string()),
                     output::duration(response.timing.total),
                     output::size(response.size()),
                 );
+                if args.assert && !args.quiet {
+                    print_checks(executed, false, "    ", Style::stderr());
+                }
             }
             Err(message) => {
                 failures += 1;

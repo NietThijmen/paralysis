@@ -1,0 +1,21 @@
+[package]
+name = "paralysis-script"
+version.workspace = true
+edition.workspace = true
+description = "Sandboxed rhai pre-request and post-response scripts for Paralysis"
+
+[dependencies]
+base64.workspace = true
+hmac.workspace = true
+indexmap.workspace = true
+md-5.workspace = true
+paralysis-http.workspace = true
+paralysis-vars.workspace = true
+paralysis-workspace.workspace = true
+rhai.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

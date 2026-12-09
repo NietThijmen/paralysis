@@ -27,10 +27,13 @@ fastrand = "2.5"
 md-5 = "0.11"
 sha2 = "0.11"
 hmac = "0.13"
+regex = "1.13"
+rhai = { version = "1.27", features = ["sync", "serde", "no_module"] }
 paralysis-history = { path = "crates/paralysis-history" }
 paralysis-cli = { path = "crates/paralysis-cli" }
 paralysis-http = { path = "crates/paralysis-http" }
 paralysis-resolve = { path = "crates/paralysis-resolve" }
+paralysis-script = { path = "crates/paralysis-script" }
 paralysis-ui = { path = "crates/paralysis-ui" }
 paralysis-vars = { path = "crates/paralysis-vars" }
 paralysis-workspace = { path = "crates/paralysis-workspace" }
