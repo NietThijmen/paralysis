@@ -55,6 +55,9 @@ impl PaletteItem {
 pub enum PaletteEvent {
     /// An item of the list was chosen, by its index in the list given.
     Picked(usize),
+    /// An item of the list became the selected one (by keys, typing or the mouse),
+    /// by its index in the list given: a chance to preview it.
+    Highlighted(usize),
     /// The prompt's text was confirmed.
     Submitted(String),
     /// The confirmation was accepted.
@@ -155,7 +158,17 @@ impl Palette {
             self.selected = 0;
             self.scroll.scroll_to_item(0);
         }
+        self.highlight(cx);
         cx.notify();
+    }
+
+    /// Tell the owner which item is selected now.
+    fn highlight(&self, cx: &mut Context<Self>) {
+        if let Mode::List { matches, .. } = &self.mode {
+            if let Some(ix) = matches.get(self.selected) {
+                cx.emit(PaletteEvent::Highlighted(*ix));
+            }
+        }
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -164,6 +177,7 @@ impl Palette {
             if count > 0 {
                 self.selected = (self.selected as isize + delta).rem_euclid(count as isize) as usize;
                 self.scroll.scroll_to_item(self.selected);
+                self.highlight(cx);
                 cx.notify();
             }
         }
@@ -203,6 +217,13 @@ impl Palette {
                     .cursor_pointer()
                     .when(selected, |this| this.bg(theme.surface_selected))
                     .hover(|style| style.bg(theme.surface_hover))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered && this.selected != row {
+                            this.selected = row;
+                            this.highlight(cx);
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected = row;
                         this.confirm_selection(cx);

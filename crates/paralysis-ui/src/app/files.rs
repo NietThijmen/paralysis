@@ -31,6 +31,8 @@ pub(super) enum Purpose {
 pub(super) struct OpenPalette {
     palette: Entity<Palette>,
     purpose: Purpose,
+    /// A theme is shown that is not the saved one, while a command is highlighted.
+    previewing: bool,
     _subscription: gpui::Subscription,
 }
 
@@ -53,7 +55,7 @@ impl Workspace {
             this.palette_event(event, window, cx)
         });
         palette.read(cx).focus(window, cx);
-        self.palette = Some(OpenPalette { palette, purpose, _subscription: subscription });
+        self.palette = Some(OpenPalette { palette, purpose, previewing: false, _subscription: subscription });
         cx.notify();
     }
 
@@ -62,13 +64,20 @@ impl Workspace {
     }
 
     fn dismiss_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.take().is_some() || self.diff.take().is_some() {
+        let palette = self.palette.take();
+        if palette.as_ref().is_some_and(|open| open.previewing) {
+            self.apply_theme(window, cx);
+        }
+        if palette.is_some() || self.diff.take().is_some() {
             window.focus(&self.focus_handle);
             cx.notify();
         }
     }
 
     fn palette_event(&mut self, event: &PaletteEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let PaletteEvent::Highlighted(ix) = event {
+            return self.preview_command(*ix, window, cx);
+        }
         let Some(open) = self.palette.as_ref() else { return };
         let result = match (event, &open.purpose) {
             (PaletteEvent::Dismissed, _) => Ok(()),
@@ -125,6 +134,26 @@ impl Workspace {
                     open.palette.update(cx, |palette, cx| palette.set_error(err, cx));
                 }
             }
+        }
+    }
+
+    /// Show the theme a highlighted "Theme: …" command would pick, as VS Code does, and
+    /// go back to the saved theme when something else is highlighted.
+    fn preview_command(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.palette.as_mut() else { return };
+        let Purpose::Command(actions) = &open.purpose else { return };
+        let theme = actions.get(ix).and_then(|action| action.as_any().downcast_ref::<crate::actions::SetTheme>());
+        match theme {
+            Some(theme) => {
+                open.previewing = true;
+                cx.set_global(Theme::choose(theme.id, window.appearance()));
+                cx.refresh_windows();
+            }
+            None if open.previewing => {
+                open.previewing = false;
+                self.apply_theme(window, cx);
+            }
+            None => {}
         }
     }
 
