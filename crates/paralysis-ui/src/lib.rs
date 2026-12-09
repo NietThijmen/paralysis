@@ -8,13 +8,17 @@ mod actions;
 mod app;
 mod code;
 pub mod components;
+mod diff_view;
 mod exchange;
+mod fuzzy;
 mod model;
+mod palette;
 mod request_editor;
 mod response_view;
 mod runtime;
 mod sidebar;
 pub mod theme;
+mod watcher;
 
 pub use actions::*;
 pub use theme::Theme;
@@ -28,6 +32,7 @@ pub fn run(start_dir: std::path::PathBuf) {
         theme::init(cx);
         actions::init(cx);
         components::init(cx);
+        palette::init(cx);
         runtime::init(cx);
         app::open_main_window(start_dir, cx);
         cx.activate(true);

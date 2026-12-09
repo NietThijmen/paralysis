@@ -10,6 +10,10 @@ actions!(
         NewRequest,
         JumpToRequest,
         SwitchEnvironment,
+        NewFolder,
+        ToggleAutosave,
+        CloseOverlay,
+        FocusFilter,
     ]
 );
 
@@ -28,6 +32,9 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("secondary-n", NewRequest, Some(WORKSPACE_CONTEXT)),
         KeyBinding::new("secondary-p", JumpToRequest, Some(WORKSPACE_CONTEXT)),
         KeyBinding::new("secondary-e", SwitchEnvironment, Some(WORKSPACE_CONTEXT)),
+        KeyBinding::new("secondary-shift-n", NewFolder, Some(WORKSPACE_CONTEXT)),
+        KeyBinding::new("secondary-f", FocusFilter, Some(WORKSPACE_CONTEXT)),
+        KeyBinding::new("escape", CloseOverlay, Some(WORKSPACE_CONTEXT)),
     ]);
 
     cx.set_menus(vec![
@@ -43,7 +50,9 @@ pub(crate) fn init(cx: &mut App) {
             name: "Request".into(),
             items: vec![
                 MenuItem::action("New Request", NewRequest),
+                MenuItem::action("New Folder", NewFolder),
                 MenuItem::action("Save", SaveRequest),
+                MenuItem::action("Toggle Autosave", ToggleAutosave),
                 MenuItem::separator(),
                 MenuItem::action("Send", SendRequest),
                 MenuItem::action("Cancel", CancelRequest),
@@ -53,6 +62,7 @@ pub(crate) fn init(cx: &mut App) {
             name: "Go".into(),
             items: vec![
                 MenuItem::action("Jump to Request…", JumpToRequest),
+                MenuItem::action("Filter Requests", FocusFilter),
                 MenuItem::action("Switch Environment…", SwitchEnvironment),
             ],
         },

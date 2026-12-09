@@ -11,9 +11,10 @@ use paralysis_resolve::{Context as Resolve, PendingAuth, StoredResponses};
 use paralysis_workspace::State;
 use tokio::task::AbortHandle;
 
-use crate::actions::{
-    CancelRequest, JumpToRequest, NewRequest, SaveRequest, SendRequest, SwitchEnvironment, WORKSPACE_CONTEXT,
-};
+mod files;
+
+use crate::actions::{CancelRequest, SaveRequest, SendRequest, SwitchEnvironment, WORKSPACE_CONTEXT};
+use crate::diff_view::Diff;
 use crate::exchange;
 use crate::request_editor::{EditorEvent, RequestEditor};
 use crate::model::{EditorInfo, ResolvedVar};
@@ -47,6 +48,14 @@ pub struct Workspace {
     response: Entity<ResponseView>,
     in_flight: Option<InFlight>,
     generations: u64,
+    palette: Option<files::OpenPalette>,
+    diff: Option<Diff>,
+    /// A short message at the bottom of the window.
+    notice: Option<SharedString>,
+    notice_task: Option<Task<()>>,
+    watcher: Option<crate::watcher::Watcher>,
+    watch_task: Option<Task<()>>,
+    autosave_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -58,13 +67,7 @@ impl Workspace {
 
         let subscriptions = vec![
             cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
-                SidebarEvent::RequestSelected(item) => {
-                    this.editor.update(cx, |editor, cx| editor.open((**item).clone(), window, cx));
-                    this.response.update(cx, |response, cx| response.show(item.id.clone().into(), cx));
-                    this.state.selected = Some(item.id.clone());
-                    this.save_state();
-                    this.refresh_info(cx);
-                }
+                SidebarEvent::RequestSelected(item) => this.open_request((**item).clone(), window, cx),
                 SidebarEvent::InvalidSelected { id, file, error, conflicted } => {
                     let (file, error, conflicted) = (file.clone(), error.clone(), *conflicted);
                     this.editor.update(cx, |editor, cx| editor.show_invalid(file, error, conflicted, cx));
@@ -76,14 +79,23 @@ impl Workspace {
                     this.refresh_info(cx);
                 }
                 SidebarEvent::ShowSecrets => this.editor.update(cx, |editor, cx| editor.show_vars(cx)),
+                SidebarEvent::Command(command) => this.command(command.clone(), window, cx),
+                SidebarEvent::CollapsedChanged => {
+                    this.state.collapsed = this.sidebar.read(cx).collapsed();
+                    this.save_state();
+                }
             }),
-            cx.subscribe(&editor, |this, _, event, cx| match event {
+            cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                 EditorEvent::Edited { id, dirty } => {
                     this.sidebar.update(cx, |sidebar, cx| sidebar.set_edited(id.clone(), *dirty, cx));
                     this.refresh_info(cx);
+                    if *dirty {
+                        this.schedule_autosave(cx);
+                    }
                 }
                 EditorEvent::PastedCurl(_) => {}
                 EditorEvent::SetSecret { name, value } => this.set_secret(name, value.clone(), cx),
+                EditorEvent::ShowDiff => this.show_diff(window, cx),
             }),
         ];
 
@@ -101,6 +113,13 @@ impl Workspace {
             response,
             in_flight: None,
             generations: 0,
+            palette: None,
+            diff: None,
+            notice: None,
+            notice_task: None,
+            watcher: None,
+            watch_task: None,
+            autosave_task: None,
             _subscriptions: subscriptions,
         };
         this.load(window, cx);
@@ -156,8 +175,28 @@ impl Workspace {
         self.project = project;
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_workspace(tree, environments, environment, problems, cx));
         self.editor.update(cx, |editor, cx| editor.clear(cx));
+        let collapsed = self.state.collapsed.clone();
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_collapsed(collapsed, cx));
+        if let Some(selected) = self.state.selected.clone() {
+            self.open_id(&selected, window, cx);
+        }
         self.refresh_info(cx);
+        self.start_watching(window, cx);
         cx.notify();
+    }
+
+    /// Show `request` in the editor and its response. With autosave on, the request
+    /// being left is saved first.
+    fn open_request(&mut self, request: paralysis_workspace::Request, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.autosave {
+            self.save_open(cx);
+        }
+        let id = request.id.clone();
+        self.editor.update(cx, |editor, cx| editor.open(request, window, cx));
+        self.response.update(cx, |response, cx| response.show(id.clone().into(), cx));
+        self.state.selected = Some(id);
+        self.save_state();
+        self.refresh_info(cx);
     }
 
     fn environment(&self, cx: &App) -> Option<String> {
@@ -363,6 +402,12 @@ impl Workspace {
     }
 
     fn save_request(&mut self, _: &SaveRequest, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_open(cx);
+    }
+
+    /// Save the open request when it has edits.
+    fn save_open(&mut self, cx: &mut Context<Self>) {
+        self.autosave_task = None;
         let Some(project) = self.project.as_mut() else { return };
         let editor = self.editor.read(cx);
         let Some(draft) = editor.request().cloned().filter(|_| editor.is_dirty()) else { return };
@@ -376,8 +421,6 @@ impl Workspace {
         }
     }
 
-    fn new_request(&mut self, _: &NewRequest, _: &mut Window, _: &mut Context<Self>) {}
-    fn jump_to_request(&mut self, _: &JumpToRequest, _: &mut Window, _: &mut Context<Self>) {}
     fn switch_environment(&mut self, _: &SwitchEnvironment, _: &mut Window, cx: &mut Context<Self>) {
         self.sidebar.update(cx, |sidebar, cx| sidebar.toggle_environment_menu(cx));
     }
@@ -421,6 +464,8 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
+        let overlays = self.render_overlays(cx);
+        let notice = self.render_notice(cx);
         let root = div()
             .key_context(WORKSPACE_CONTEXT)
             .track_focus(&self.focus_handle)
@@ -437,6 +482,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_request))
             .on_action(cx.listener(Self::jump_to_request))
             .on_action(cx.listener(Self::switch_environment))
+            .on_action(cx.listener(Self::new_folder))
+            .on_action(cx.listener(Self::toggle_autosave))
+            .on_action(cx.listener(Self::focus_filter))
+            .on_action(cx.listener(Self::close_overlay))
+            .relative()
             .flex()
             .child(
                 div()
@@ -457,6 +507,8 @@ impl Render for Workspace {
                     .child(self.editor.clone()),
             )
             .child(div().flex_1().min_w_0().h_full().child(self.response.clone()))
+            .children(notice)
+            .children(overlays)
             .into_any_element()
     }
 }

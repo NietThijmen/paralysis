@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui::{anchored, deferred, div, prelude::*, px, App, ElementId, SharedString, Window};
+use gpui::{anchored, deferred, div, prelude::*, px, App, ElementId, Pixels, Point, SharedString, Window};
 
 use crate::theme::Theme;
 
@@ -17,9 +17,16 @@ pub struct PopupMenu {
     selected: Option<usize>,
     on_select: Option<Handler>,
     on_dismiss: Option<Dismiss>,
+    position: Option<Point<Pixels>>,
 }
 
 impl PopupMenu {
+    /// Open at a window position, e.g. where a right click happened.
+    pub fn at(mut self, position: Point<Pixels>) -> Self {
+        self.position = Some(position);
+        self
+    }
+
     pub fn new(id: impl Into<ElementId>, items: impl IntoIterator<Item = impl Into<SharedString>>) -> Self {
         Self {
             id: id.into(),
@@ -27,6 +34,7 @@ impl PopupMenu {
             selected: None,
             on_select: None,
             on_dismiss: None,
+            position: None,
         }
     }
 
@@ -66,8 +74,13 @@ impl RenderOnce for PopupMenu {
                 .child(label)
         });
 
+        let anchor = anchored().snap_to_window_with_margin(px(8.));
+        let anchor = match self.position {
+            Some(position) => anchor.position(position),
+            None => anchor,
+        };
         deferred(
-            anchored().snap_to_window_with_margin(px(8.)).child(
+            anchor.child(
                 div()
                     .id(self.id)
                     .occlude()

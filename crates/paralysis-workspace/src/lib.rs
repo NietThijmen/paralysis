@@ -263,6 +263,13 @@ impl Workspace {
         path
     }
 
+    /// The text `request` would be saved as, for showing a diff against its file.
+    pub fn render_request(&self, request: &Request) -> Result<String, Error> {
+        let path = if request.file.as_os_str().is_empty() { self.request_path(&request.id) } else { request.file.clone() };
+        let existing = fs::read_to_string(&path).ok();
+        writer::render(request, existing.as_deref()).map_err(|message| Error::Invalid { path, message })
+    }
+
     /// Write `request` to its file, changing only the fields that differ from what is
     /// on disk, and update the tree. Returns the request as saved.
     pub fn save_request(&mut self, request: &Request) -> Result<Request, Error> {

@@ -54,6 +54,8 @@ pub enum EditorEvent {
     PastedCurl(String),
     /// A value was entered for a `!secret` variable, for `local/secrets.yaml`.
     SetSecret { name: String, value: String },
+    /// Show how the edits differ from the file on disk.
+    ShowDiff,
 }
 
 /// Text inputs, one per field of the request.
@@ -136,6 +138,8 @@ pub struct RequestEditor {
     pre_from_file: bool,
     post_from_file: bool,
     info: EditorInfo,
+    /// The version on disk, when it changed while the open request had edits.
+    external: Option<Request>,
     /// One input per unset secret, to give it a value.
     secret_inputs: Vec<(String, Entity<TextInput>)>,
 
@@ -241,16 +245,24 @@ impl RequestEditor {
             post_from_file: false,
             info: EditorInfo::default(),
             secret_inputs: Vec::new(),
+            external: None,
             inputs,
             tables,
             _subscriptions: subscriptions,
         }
     }
 
-    /// Show `request`, or the edits made to it earlier in this session.
+    /// Show `request`, or the edits made to it earlier in this session, and focus the URL.
     pub fn open(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(request, cx);
+        let url_focus = self.inputs.url.read(cx).focus_handle(cx);
+        window.focus(&url_focus);
+    }
+
+    fn show(&mut self, request: Request, cx: &mut Context<Self>) {
         let draft = self.drafts.get(&request.id).cloned().unwrap_or_else(|| request.clone());
         self.original = Some(request);
+        self.external = None;
         self.invalid = None;
         self.save_error = None;
         self.method_menu_open = false;
@@ -261,14 +273,12 @@ impl RequestEditor {
         if self.active_tab == Tab::Body && self.draft.as_ref().is_some_and(|d| d.body.kind == BodyKind::None) {
             self.active_tab = Tab::Params;
         }
-        let url_focus = self.inputs.url.read(cx).focus_handle(cx);
-        window.focus(&url_focus);
         cx.notify();
     }
 
     /// Replace the open request with `request` as an edit (after a curl import), so
     /// the change shows as unsaved.
-    #[allow(dead_code)] // TODO(watcher, curl import): used in the next phases
+    #[allow(dead_code)] // TODO(curl import): used in the next phase
     pub fn replace_draft(&mut self, request: Request, cx: &mut Context<Self>) {
         if self.draft.is_none() {
             return;
@@ -282,15 +292,22 @@ impl RequestEditor {
     pub fn show_invalid(&mut self, file: PathBuf, error: String, conflicted: bool, cx: &mut Context<Self>) {
         self.original = None;
         self.draft = None;
+        self.external = None;
         self.method_menu_open = false;
         self.invalid = Some((file, error.into(), conflicted));
         cx.notify();
+    }
+
+    /// The file of the invalid request on screen, if one is shown.
+    pub fn invalid_file(&self) -> Option<&PathBuf> {
+        self.invalid.as_ref().map(|(file, ..)| file)
     }
 
     /// Close whatever is open, e.g. after the workspace was replaced.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.original = None;
         self.draft = None;
+        self.external = None;
         self.drafts.clear();
         self.invalid = None;
         self.save_error = None;
@@ -303,15 +320,8 @@ impl RequestEditor {
     }
 
     /// The request as loaded from disk.
-    #[allow(dead_code)] // TODO(watcher, curl import): used in the next phases
     pub fn original(&self) -> Option<&Request> {
         self.original.as_ref()
-    }
-
-    /// Requests with unsaved edits, by id.
-    #[allow(dead_code)] // TODO(watcher, curl import): used in the next phases
-    pub fn dirty_ids(&self) -> impl Iterator<Item = &String> {
-        self.drafts.keys()
     }
 
     /// Whether the open request has edits that are not saved.
@@ -325,6 +335,7 @@ impl RequestEditor {
     /// The open request was written to disk as `saved`: it is the new original.
     pub fn mark_saved(&mut self, saved: Request, cx: &mut Context<Self>) {
         self.save_error = None;
+        self.external = None;
         if let Some(draft) = self.draft.as_mut().filter(|draft| draft.id == saved.id) {
             draft.file = saved.file.clone();
             self.original = Some(saved);
@@ -332,36 +343,78 @@ impl RequestEditor {
         }
     }
 
-    /// The file of an open request changed on disk and there are no edits: show the
-    /// new version. With edits, keep them; the app asks what to do.
-    #[allow(dead_code)] // TODO(watcher, curl import): used in the next phases
-    pub fn reload_original(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
-        if self.original.as_ref().is_some_and(|o| o.id == request.id) && !self.is_dirty() {
+    /// The file of the open request changed on disk. Without edits, show the new
+    /// version; with edits, keep them and ask which version wins.
+    pub fn changed_on_disk(&mut self, request: Request, cx: &mut Context<Self>) {
+        let Some(original) = self.original.as_ref().filter(|o| o.id == request.id) else { return };
+        if original.same_content(&request) {
+            return;
+        }
+        if self.is_dirty() {
+            self.external = Some(request);
+            cx.notify();
+        } else {
             self.drafts.remove(&request.id);
-            self.open(request, window, cx);
-        } else if self.original.as_ref().is_some_and(|o| o.id == request.id) {
-            self.original = Some(request);
+            self.show(request, cx);
+        }
+    }
+
+    /// The version on disk that differs from the one being edited, if any.
+    pub fn external(&self) -> Option<&Request> {
+        self.external.as_ref()
+    }
+
+    /// Keep the edits; saving will overwrite the version on disk.
+    fn keep_mine(&mut self, cx: &mut Context<Self>) {
+        if let Some(theirs) = self.external.take() {
+            if let Some(draft) = self.draft.as_mut() {
+                draft.file = theirs.file.clone();
+            }
+            self.original = Some(theirs);
             self.draft_changed(cx);
         }
     }
 
-    /// Throw away the edits of the open request.
-    #[allow(dead_code)] // TODO(watcher, curl import): used in the next phases
-    pub fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(original) = self.original.clone() {
-            self.drafts.remove(&original.id);
-            self.open(original, window, cx);
-            cx.emit(EditorEvent::Edited { id: self.draft.as_ref().map(|d| d.id.clone()).unwrap_or_default(), dirty: false });
+    /// Drop the edits and show the version on disk.
+    fn take_theirs(&mut self, cx: &mut Context<Self>) {
+        if let Some(theirs) = self.external.take() {
+            self.drafts.remove(&theirs.id);
+            let id = theirs.id.clone();
+            self.show(theirs, cx);
+            cx.emit(EditorEvent::Edited { id, dirty: false });
         }
     }
 
-    /// Forget edits of a request that was renamed, moved or deleted.
-    #[allow(dead_code)] // TODO(watcher, curl import): used in the next phases
+    /// Requests were renamed or moved: `rename` maps an old id to its new one, or
+    /// returns `None` when the id is not affected. `path` gives a new id's file.
+    pub fn rekey(&mut self, rename: impl Fn(&str) -> Option<String>, path: impl Fn(&str) -> PathBuf, cx: &mut Context<Self>) {
+        let retarget = |request: &mut Request| {
+            if let Some(new_id) = rename(&request.id) {
+                request.file = path(&new_id);
+                request.id = new_id;
+            }
+        };
+        self.drafts = std::mem::take(&mut self.drafts)
+            .into_values()
+            .map(|mut draft| {
+                retarget(&mut draft);
+                (draft.id.clone(), draft)
+            })
+            .collect();
+        for request in [self.draft.as_mut(), self.original.as_mut(), self.external.as_mut()].into_iter().flatten() {
+            retarget(request);
+        }
+        cx.notify();
+    }
+
+    /// Forget a request that was deleted (or a folder, with everything in it).
     pub fn forget(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.drafts.remove(id);
-        if self.draft.as_ref().is_some_and(|d| d.id == id || d.id.starts_with(&format!("{id}/"))) {
+        let affected = |other: &str| other == id || other.starts_with(&format!("{id}/"));
+        self.drafts.retain(|draft, _| !affected(draft));
+        if self.draft.as_ref().is_some_and(|d| affected(&d.id)) {
             self.original = None;
             self.draft = None;
+            self.external = None;
         }
         cx.notify();
     }
@@ -421,7 +474,7 @@ impl RequestEditor {
         }
     }
 
-    #[allow(dead_code)] // TODO(watcher, curl import): used in the next phases
+    #[allow(dead_code)] // TODO(curl import): used in the next phase
     pub fn url_input(&self) -> &Entity<TextInput> {
         &self.inputs.url
     }
@@ -1019,6 +1072,38 @@ fn var_lookup(info: &EditorInfo) -> VarLookup {
     })
 }
 
+impl RequestEditor {
+    fn render_external_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.surface_hover))
+                .child(label)
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.warning.opacity(0.12))
+            .text_xs()
+            .child(div().flex_1().text_color(theme.text).child("This request changed on disk while you were editing it."))
+            .child(button("keep-mine", "Keep mine").on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))))
+            .child(button("take-theirs", "Take theirs").on_click(cx.listener(|this, _, _, cx| this.take_theirs(cx))))
+            .child(button("show-diff", "Show diff").on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::ShowDiff))))
+    }
+}
+
 fn script_fields(script: &Option<Script>) -> (bool, String, String) {
     match script {
         None => (false, String::new(), String::new()),
@@ -1111,6 +1196,7 @@ impl Render for RequestEditor {
             .flex_col()
             .size_full()
             .child(self.render_url_bar(&request, cx))
+            .when(self.external.is_some(), |this| this.child(self.render_external_banner(cx)))
             .child(tabs)
             .child(
                 div()

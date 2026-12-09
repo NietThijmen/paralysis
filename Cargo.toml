@@ -28,6 +28,9 @@ md-5 = "0.11"
 sha2 = "0.11"
 hmac = "0.13"
 regex = "1.13"
+notify-debouncer-full = "0.8"
+similar = "3.2"
+futures = "0.3"
 rhai = { version = "1.27", features = ["sync", "serde", "no_module"] }
 paralysis-history = { path = "crates/paralysis-history" }
 paralysis-cli = { path = "crates/paralysis-cli" }
