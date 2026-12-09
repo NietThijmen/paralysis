@@ -55,6 +55,44 @@ fn free_stem(dir: &Path, stem: &str) -> String {
     (2..).map(|n| format!("{stem}-{n}")).find(|s| !taken(s)).expect("an unbounded range finds a free name")
 }
 
+/// Add `lines` (`name: value`) at the end of the `variables:` block of `text`, or a
+/// new block at the end.
+fn insert_variables(text: &str, lines: &[String]) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    let Some(start) = all.iter().position(|line| line.trim_end() == "variables:") else {
+        let mut out = text.to_string();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("variables:\n");
+        for line in lines {
+            out.push_str(&format!("  {line}\n"));
+        }
+        return out;
+    };
+    // The block runs while lines are indented (or blank / comments).
+    let mut end = start + 1;
+    let mut indent = None;
+    for (ix, line) in all.iter().enumerate().skip(start + 1) {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let width = line.len() - line.trim_start().len();
+        if width == 0 {
+            break;
+        }
+        indent.get_or_insert(width);
+        end = ix + 1;
+    }
+    let pad = " ".repeat(indent.unwrap_or(2));
+    let mut out: Vec<String> = all[..end].iter().map(|line| line.to_string()).collect();
+    out.extend(lines.iter().map(|line| format!("{pad}{line}")));
+    out.extend(all[end..].iter().map(|line| line.to_string()));
+    let mut text = out.join("\n");
+    text.push('\n');
+    text
+}
+
 impl Workspace {
     /// The directory of folder `id` (empty for the root).
     pub fn folder_path(&self, id: &str) -> PathBuf {
@@ -209,6 +247,87 @@ impl Workspace {
         self.reload()
     }
 
+    /// Set `name`, `source` and `auth` in folder `id`'s `_folder.yaml` (creating the
+    /// folder and file when needed); `None` leaves a key as it is. Other keys are kept.
+    /// The tree is not reloaded.
+    pub fn save_folder_settings(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        source: Option<&str>,
+        auth: Option<&crate::request::Auth>,
+    ) -> Result<(), Error> {
+        let dir = self.folder_path(id);
+        fs::create_dir_all(&dir).map_err(Error::io(&dir))?;
+        let path = dir.join(FOLDER_FILE);
+        let invalid = |message: String| Error::Invalid { path: path.clone(), message };
+        let existing = match fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(source) => return Err(Error::Io { path, source }),
+        };
+        let mut map = match &existing {
+            Some(text) => yaml::parse_mapping(text).map_err(invalid)?,
+            None => serde_yaml_ng::Mapping::new(),
+        };
+        if let Some(name) = name {
+            map.insert("name".into(), Value::from(name));
+        }
+        if let Some(source) = source {
+            map.insert("source".into(), Value::from(source));
+        }
+        if let Some(auth) = auth {
+            match crate::request::auth_value(auth) {
+                Some(value) => map.insert("auth".into(), value),
+                None => map.remove("auth"),
+            };
+        }
+        let text = serde_yaml_ng::to_string(&map).map_err(|err| invalid(err.to_string()))?;
+        if existing.as_deref() != Some(text.as_str()) {
+            write_atomic(&path, &text).map_err(Error::io(&path))?;
+        }
+        Ok(())
+    }
+
+    /// Add the variables of `vars` that environment `name` does not have yet, creating
+    /// `environments/<name>.yaml` when needed. The file is edited as text, so its
+    /// comments and layout are kept. Returns the names added. Not reloaded.
+    pub fn add_environment_variables(&self, name: &str, vars: &[(String, crate::config::Variable)]) -> Result<Vec<String>, Error> {
+        check_stem(name).map_err(|message| Error::Invalid { path: self.dir.join("environments"), message })?;
+        let path = self.dir.join("environments").join(format!("{name}.yaml"));
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(source) => return Err(Error::Io { path, source }),
+        };
+        let have = yaml::parse_mapping(if text.trim().is_empty() { "{}" } else { &text })
+            .and_then(|map| crate::config::variables(&map))
+            .map_err(|message| Error::Invalid { path: path.clone(), message })?;
+        let mut lines = Vec::new();
+        let mut added = Vec::new();
+        for (var, value) in vars {
+            if have.contains_key(var) || added.contains(var) {
+                continue;
+            }
+            let rendered = match value {
+                crate::config::Variable::Secret => "!secret".to_string(),
+                crate::config::Variable::Value(value) => {
+                    serde_yaml_ng::to_string(value).map_err(|err| Error::Invalid { path: path.clone(), message: err.to_string() })?.trim_end().to_string()
+                }
+            };
+            let key = serde_yaml_ng::to_string(var).map_err(|err| Error::Invalid { path: path.clone(), message: err.to_string() })?;
+            lines.push(format!("{}: {rendered}", key.trim_end()));
+            added.push(var.clone());
+        }
+        if added.is_empty() {
+            return Ok(added);
+        }
+        let text = insert_variables(&text, &lines);
+        fs::create_dir_all(path.parent().expect("an environment file has a folder")).map_err(Error::io(&path))?;
+        write_atomic(&path, &text).map_err(Error::io(&path))?;
+        Ok(added)
+    }
+
     /// Change the `order:` list of folder `id`'s `_folder.yaml`, if it has one.
     fn edit_order(&self, id: &str, edit: impl FnOnce(&mut Vec<String>)) -> Result<(), Error> {
         let path = self.folder_path(id).join(FOLDER_FILE);
@@ -255,6 +374,16 @@ impl Workspace {
 mod tests {
     use super::*;
     use crate::DIR_NAME;
+
+    #[test]
+    fn inserts_environment_variables() {
+        let lines = vec!["b: 2".to_string(), "c: !secret".to_string()];
+        assert_eq!(insert_variables("", &lines), "variables:\n  b: 2\n  c: !secret\n");
+        assert_eq!(
+            insert_variables("# top\nvariables:\n    a: 1 # one\n\n    # note\nother: x\n", &lines),
+            "# top\nvariables:\n    a: 1 # one\n    b: 2\n    c: !secret\n\n    # note\nother: x\n"
+        );
+    }
 
     fn workspace() -> (tempfile::TempDir, Workspace) {
         let temp = tempfile::tempdir().unwrap();

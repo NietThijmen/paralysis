@@ -46,6 +46,26 @@ pub(crate) fn import_curl(workspace: &mut Workspace, command: &str, into: Option
     Ok(ExitCode::SUCCESS)
 }
 
+/// `import openapi` / `import insomnia`: write the document's requests into a folder,
+/// merging with an earlier import of it.
+pub(crate) fn import_document(
+    workspace: &mut Workspace,
+    format: paralysis_import::Format,
+    source: &str,
+    into: Option<&str>,
+    envs: &[String],
+) -> Result<ExitCode, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|err| err.to_string())?;
+    let client = paralysis_http::HttpClient::new().map_err(|err| err.to_string())?;
+    let cwd = std::env::current_dir().map_err(|err| err.to_string())?;
+    let text = runtime.block_on(paralysis_import::read_source(&client, source, &cwd))?;
+    let label = paralysis_import::source_label(source, workspace.project_dir());
+    let (plan, folder) = paralysis_import::plan_for(&text, Some(format), &label, into)?;
+    let report = paralysis_import::apply(workspace, plan, &folder, envs)?;
+    println!("{}", report.summary());
+    Ok(ExitCode::SUCCESS)
+}
+
 /// `export curl`: print the request as a curl command, resolved for the selected
 /// environment unless `raw`.
 pub(crate) fn export_curl(workspace: &Workspace, target: &str, env: Option<&str>, raw: bool) -> Result<ExitCode, String> {

@@ -4087,6 +4087,7 @@ dependencies = [
  "indexmap",
  "paralysis-http",
  "paralysis-workspace",
+ "serde",
  "serde_json",
  "serde_yaml_ng",
  "tempfile",

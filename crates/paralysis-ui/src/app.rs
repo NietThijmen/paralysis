@@ -524,6 +524,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::close_overlay))
             .on_action(cx.listener(Self::copy_as_curl))
             .on_action(cx.listener(Self::copy_as_curl_raw))
+            .on_action(cx.listener(Self::import_document))
             .relative()
             .flex()
             .child(

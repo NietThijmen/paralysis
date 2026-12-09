@@ -20,6 +20,10 @@ pub enum SidebarCommand {
     Duplicate { id: String },
     Delete { id: String },
     Move { id: String, to: String },
+    /// Import an OpenAPI document or Insomnia export into a new folder in `folder`.
+    Import { folder: String },
+    /// Import folder `id` again from the `source:` recorded in its `_folder.yaml`.
+    Reimport { id: String },
 }
 
 pub enum SidebarEvent {
@@ -305,6 +309,17 @@ impl Sidebar {
         }
         if kind == NodeKind::Request {
             items.push(("Duplicate", SidebarCommand::Duplicate { id: id.clone() }));
+        }
+        if kind != NodeKind::Request && kind != NodeKind::Invalid {
+            items.push(("Import OpenAPI or Insomnia…", SidebarCommand::Import { folder: id.clone() }));
+        }
+        let imported = kind == NodeKind::Folder
+            && matches!(
+                TreeNode::find(&self.tree, &id),
+                Some(TreeNode::Folder { settings, .. }) if settings.source.as_deref().and_then(paralysis_import::parse_source).is_some()
+            );
+        if imported {
+            items.push(("Re-import from source", SidebarCommand::Reimport { id: id.clone() }));
         }
         if kind != NodeKind::Root {
             items.push(("Delete…", SidebarCommand::Delete { id: id.clone() }));

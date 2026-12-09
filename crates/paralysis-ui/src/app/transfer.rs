@@ -3,12 +3,14 @@
 
 use std::sync::Arc;
 
-use gpui::{ClipboardItem, Context, Window};
+use gpui::{AppContext, ClipboardItem, Context, Window};
 use paralysis_import::curl;
 use paralysis_resolve::{Context as Resolve, PendingAuth, StoredResponses};
 
 use super::Workspace;
-use crate::actions::{CopyAsCurl, CopyAsCurlRaw};
+use crate::actions::{CopyAsCurl, CopyAsCurlRaw, ImportDocument};
+use crate::runtime::Network;
+use crate::sidebar::SidebarCommand;
 
 impl Workspace {
     /// Replace the open request's method, URL, query, headers, auth, body and options
@@ -68,5 +70,76 @@ impl Workspace {
         let command = curl::export_raw(request, project.config.defaults.base_url.as_deref());
         cx.write_to_clipboard(ClipboardItem::new_string(command));
         self.notify("Copied as curl, with {{ variables }} as written.", cx);
+    }
+
+    pub(super) fn import_document(&mut self, _: &ImportDocument, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.sidebar.read(cx).current_folder();
+        self.command(SidebarCommand::Import { folder }, window, cx);
+    }
+
+    /// Import `source` (a path relative to the project, or a URL): into `folder` when
+    /// given (a re-import), else into a new folder in `parent` named after the
+    /// document. Reading and writing happen off the UI thread; a notice reports back.
+    pub(super) fn start_import(&mut self, source: &str, parent: &str, folder: Option<String>, cx: &mut Context<Self>) -> Result<(), String> {
+        let project = self.project.clone().ok_or("No workspace")?;
+        if source.is_empty() {
+            return Err("Type a file path or a URL".into());
+        }
+        let base = project.project_dir().to_path_buf();
+        let source = if source.contains("://") { source.to_string() } else { base.join(source).to_string_lossy().into_owned() };
+        let label = paralysis_import::source_label(&source, &base);
+        let network = Network::get(cx);
+        let client = network.client();
+        let fetch = {
+            let source = source.clone();
+            network.spawn(async move { paralysis_import::read_source(&client, &source, &base).await })
+        };
+        let parent = parent.to_string();
+        self.notify(&format!("Importing {label}…"), cx);
+        cx.spawn(async move |this, cx| {
+            let text = match fetch.await {
+                Ok(result) => result,
+                Err(err) => Err(err.to_string()),
+            };
+            let done = cx
+                .background_spawn(async move {
+                    let text = text?;
+                    let (plan, default) = paralysis_import::plan_for(&text, None, &label, folder.as_deref())?;
+                    let into = folder.unwrap_or_else(|| paralysis_workspace::ops::join_id(&parent, &default));
+                    let mut project = project;
+                    let report = paralysis_import::apply(&mut project, plan, &into, &[])?;
+                    Ok::<_, String>((project, report, into))
+                })
+                .await;
+            this.update(cx, |this, cx| match done {
+                Ok((project, report, into)) => {
+                    eprintln!("paralysis: import\n{}", report.summary());
+                    this.project = Some(project);
+                    this.sync_tree(cx);
+                    this.sidebar.update(cx, |sidebar, cx| sidebar.reveal(&into, cx));
+                    let mut message = format!(
+                        "Imported {into}: {} added, {} updated, {} unchanged",
+                        report.added.len(),
+                        report.updated.len(),
+                        report.unchanged.len()
+                    );
+                    let kept: usize = report.updated.iter().filter(|(_, kept)| !kept.is_empty()).count() + report.kept.len();
+                    if kept > 0 {
+                        message.push_str(&format!(" · kept your edits in {kept}"));
+                    }
+                    if !report.removed_upstream.is_empty() {
+                        message.push_str(&format!(" · {} no longer in the source", report.removed_upstream.len()));
+                    }
+                    if !report.warnings.is_empty() {
+                        message.push_str(&format!(" · {} warnings (see the terminal)", report.warnings.len()));
+                    }
+                    this.notify(&message, cx);
+                }
+                Err(err) => this.notify(&format!("Import failed: {err}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+        Ok(())
     }
 }

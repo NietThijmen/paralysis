@@ -24,6 +24,7 @@ pub(super) enum Purpose {
     NewFolder { parent: String },
     Rename { id: String },
     Delete { id: String },
+    Import { folder: String },
 }
 
 pub(super) struct OpenPalette {
@@ -91,6 +92,10 @@ impl Workspace {
             (PaletteEvent::Confirmed, Purpose::Delete { id }) => {
                 let id = id.clone();
                 self.delete(&id, cx)
+            }
+            (PaletteEvent::Submitted(source), Purpose::Import { folder }) => {
+                let folder = folder.clone();
+                self.start_import(source.trim(), &folder, None, cx)
             }
             _ => return,
         };
@@ -207,6 +212,22 @@ impl Workspace {
                     }
                     Ok(None) => {}
                     Err(err) => self.notify(&err.to_string(), cx),
+                }
+            }
+            SidebarCommand::Import { folder } => {
+                let title = format!("Import into {} from an OpenAPI or Insomnia file, or a URL", folder_label(&folder));
+                self.open_palette(Purpose::Import { folder }, |cx| Palette::prompt(&title, "", cx), window, cx);
+            }
+            SidebarCommand::Reimport { id } => {
+                let source = self.project.as_ref().and_then(|p| match TreeNode::find(&p.tree, &id) {
+                    Some(TreeNode::Folder { settings, .. }) => settings.source.clone(),
+                    _ => None,
+                });
+                let Some((_, source)) = source.as_deref().and_then(paralysis_import::parse_source) else { return };
+                let (parent, _) = split_id(&id);
+                let (source, parent) = (source.to_string(), parent.to_string());
+                if let Err(err) = self.start_import(&source, &parent, Some(id.clone()), cx) {
+                    self.notify(&err, cx);
                 }
             }
             SidebarCommand::Move { id, to } => {

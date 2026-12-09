@@ -16,6 +16,7 @@ actions!(
         FocusFilter,
         CopyAsCurl,
         CopyAsCurlRaw,
+        ImportDocument,
     ]
 );
 
@@ -59,6 +60,7 @@ pub(crate) fn init(cx: &mut App) {
                 MenuItem::separator(),
                 MenuItem::action("Copy as curl", CopyAsCurl),
                 MenuItem::action("Copy as curl with {{ variables }}", CopyAsCurlRaw),
+                MenuItem::action("Import OpenAPI or Insomnia…", ImportDocument),
                 MenuItem::separator(),
                 MenuItem::action("Send", SendRequest),
                 MenuItem::action("Cancel", CancelRequest),

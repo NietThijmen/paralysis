@@ -8,6 +8,7 @@ description = "Import requests from curl, OpenAPI and Insomnia, and export them 
 indexmap.workspace = true
 paralysis-http.workspace = true
 paralysis-workspace.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 

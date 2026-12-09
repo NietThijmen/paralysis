@@ -92,6 +92,23 @@ enum ImportCommand {
         #[arg(long, value_name = "ID")]
         into: Option<String>,
     },
+    /// Import an OpenAPI 3.0/3.1 document (JSON or YAML) as a folder of requests.
+    /// Importing the same source again updates what you have not edited.
+    Openapi(ImportDocument),
+    /// Import an Insomnia v4 export: folders, requests and environments.
+    Insomnia(ImportDocument),
+}
+
+#[derive(Debug, clap::Args)]
+struct ImportDocument {
+    /// A file, or an http(s):// URL.
+    source: String,
+    /// The folder to import into [default: named after the document].
+    #[arg(long, value_name = "FOLDER")]
+    into: Option<String>,
+    /// Environment to add the document's variables to; repeat for more [default: all].
+    #[arg(short, long = "env", value_name = "NAME")]
+    envs: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -178,6 +195,12 @@ impl Command {
             Command::Import(ImportCommand::Curl { command, into }) => {
                 load(start).and_then(|mut ws| transfer::import_curl(&mut ws, &command, into.as_deref()))
             }
+            Command::Import(ImportCommand::Openapi(doc)) => load(start).and_then(|mut ws| {
+                transfer::import_document(&mut ws, paralysis_import::Format::OpenApi, &doc.source, doc.into.as_deref(), &doc.envs)
+            }),
+            Command::Import(ImportCommand::Insomnia(doc)) => load(start).and_then(|mut ws| {
+                transfer::import_document(&mut ws, paralysis_import::Format::Insomnia, &doc.source, doc.into.as_deref(), &doc.envs)
+            }),
             Command::Export(ExportCommand::Curl { request, env, raw }) => {
                 load(start).and_then(|ws| transfer::export_curl(&ws, &request, env.as_deref(), raw))
             }

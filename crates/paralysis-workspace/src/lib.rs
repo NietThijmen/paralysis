@@ -262,7 +262,14 @@ impl Workspace {
         path.set_extension("yaml");
         path
     }
+}
 
+/// The text of `request` as a new file, ignoring any file it has.
+pub fn render_fresh(request: &Request) -> Result<String, String> {
+    writer::render(request, None)
+}
+
+impl Workspace {
     /// The text `request` would be saved as, for showing a diff against its file.
     pub fn render_request(&self, request: &Request) -> Result<String, Error> {
         let path = if request.file.as_os_str().is_empty() { self.request_path(&request.id) } else { request.file.clone() };
