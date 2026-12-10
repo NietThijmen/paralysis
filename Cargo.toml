@@ -1,5 +1,6 @@
 [workspace]
 members = [".", "crates/*"]
+exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
@@ -53,3 +54,7 @@ edition.workspace = true
 [dependencies]
 paralysis-cli.workspace = true
 paralysis-ui.workspace = true
+
+# xattr 0.2.3 (via gpui -> zed-async-tar) uses libc::ENOATTR, which libc 0.2.191 removed on Linux.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
